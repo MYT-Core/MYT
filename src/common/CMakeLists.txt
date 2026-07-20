@@ -123,6 +123,8 @@ target_include_directories(common
     ${Boost_INCLUDE_DIRS})
 
 if (STACK_TRACE_USE_WRAP)
+  set_property(TARGET common APPEND PROPERTY LINK_FLAGS
+    "-Wl,--wrap=__cxa_throw")
   set_property(TARGET common APPEND PROPERTY INTERFACE_LINK_OPTIONS
     "-Wl,--wrap=__cxa_throw"
     "-Wl,-u,__wrap___cxa_throw")
