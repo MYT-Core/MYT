@@ -44,6 +44,7 @@
 #include <map>
 #include <unordered_set>
 #include <set>
+#include <limits>
 #include "serialization.h"
 
 namespace serialization
@@ -65,7 +66,7 @@ namespace serialization
 
 template <class Archive, class Container>
 std::enable_if_t<::serialization::is_container<Container>::value, bool>
-do_serialize(Archive &ar, Container &c)
+do_serialize(Archive &ar, Container &c, size_t max_cnt = std::numeric_limits<size_t>::max())
 {
-    return ::do_serialize_container(ar, c);
+    return ::do_serialize_container(ar, c, max_cnt);
 }
