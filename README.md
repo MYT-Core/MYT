@@ -9,6 +9,16 @@ premine, no ICO, no team allocation).
 [BitcoinTalk](https://bitcointalk.org/index.php?topic=5577468.0) ·
 [Discord](https://discord.gg/nuWjx7kvqp)
 
+## Current release
+
+[`v1.1.0-mainnet`](https://github.com/MYT-Core/MYT/releases/tag/v1.1.0-mainnet) is a
+security update without consensus changes: the security fixes of upstream Monero
+up to v0.18.5.4, RandomX v1.2.3 and mainnet checkpoints every 10,000 blocks.
+
+To update a node, stop `mytd`, replace the binaries and start it again. No resync
+is needed. Nodes and miners still on `v1.0.3-mainnet` keep working: both versions
+accept each other's blocks and transactions.
+
 ## Network
 
 | Parameter | Value |
