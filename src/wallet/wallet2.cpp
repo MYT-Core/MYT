@@ -13223,6 +13223,24 @@ uint64_t wallet2::get_daemon_blockchain_target_height(string &err)
 
 uint64_t wallet2::get_approximate_blockchain_height() const
 {
+  if (m_nettype == MAINNET)
+  {
+    // The MYT hard fork table carries placeholder times, so it cannot anchor this estimate.
+    // Anchor on a real MYT mainnet block instead: height 340,000 was mined before
+    // 2026-12-02 00:00:00 UTC. Extrapolate at twice the target block time so the estimate
+    // stays below the real height. A low estimate only lengthens the first scan of a new
+    // wallet; a high one would make it skip incoming payments.
+    static const uint64_t anchor_height = 340000;
+    static const time_t anchor_time = 1796169600;
+    static const time_t conservative_seconds_per_block = 2 * DIFFICULTY_TARGET_V2;
+    uint64_t approx_blockchain_height = anchor_height;
+    const time_t now = time(NULL);
+    if (now > anchor_time)
+      approx_blockchain_height += (now - anchor_time) / conservative_seconds_per_block;
+    LOG_PRINT_L2("Calculated blockchain height: " << approx_blockchain_height);
+    return approx_blockchain_height;
+  }
+
   const size_t wallet_num_hard_forks = m_nettype == TESTNET  ? num_testnet_hard_forks
                                      : m_nettype == STAGENET ? num_stagenet_hard_forks
                                      :                         num_mainnet_hard_forks;
