@@ -19,6 +19,12 @@ OUTPUT_DIR="${SOURCE_DIR}/release-win"
 ARTIFACT_ROOT="${OUTPUT_DIR}/myt-${VERSION}-win64"
 BIN_DIR="${ARTIFACT_ROOT}/bin"
 
+ZIP_PATH="${OUTPUT_DIR}/myt-${VERSION}-win64.zip"
+
+# Always package from a fresh staging folder into a new zip, so files from an earlier
+# build of the same version can never end up in the release.
+rm -rf "${ARTIFACT_ROOT}"
+rm -f "${ZIP_PATH}"
 mkdir -p "${OUTPUT_DIR}" "${BIN_DIR}"
 
 cd "${DEPENDS_DIR}"
@@ -49,8 +55,14 @@ if [[ ! -f "${LAUNCHER_EXE}" ]]; then
   echo "Build it first with scripts/windows/MYTLauncherExe/build_launcher.bat (.NET 8)."
   exit 1
 fi
-if [[ "${LAUNCHER_EXE}" -ot "${SOURCE_DIR}/scripts/windows/MYTLauncherExe/Program.cs" ]]; then
-  echo "Launcher is older than its source; rebuild it before packaging."
+# The launcher must be newer than every one of its source files (Program.cs, MainForm.cs,
+# the project file and anything else outside the build output folders).
+LAUNCHER_SRC="${SOURCE_DIR}/scripts/windows/MYTLauncherExe"
+STALE_SOURCES="$(find "${LAUNCHER_SRC}" -type f -newer "${LAUNCHER_EXE}" \
+  -not -path "${LAUNCHER_SRC}/publish/*" -not -path "${LAUNCHER_SRC}/bin/*" -not -path "${LAUNCHER_SRC}/obj/*")"
+if [[ -n "${STALE_SOURCES}" ]]; then
+  echo "Launcher is older than these source files; rebuild it before packaging:"
+  echo "${STALE_SOURCES}"
   exit 1
 fi
 cp "${LAUNCHER_EXE}" "${BIN_DIR}/MYTLauncher.exe"
@@ -74,4 +86,4 @@ README
 )
 
 echo "Windows release artifacts created in: ${OUTPUT_DIR}"
-echo "Zip: ${OUTPUT_DIR}/myt-${VERSION}-win64.zip"
+echo "Zip: ${ZIP_PATH} ($(sha256sum "${ZIP_PATH}" | cut -d' ' -f1))"
