@@ -135,6 +135,7 @@ set(unit_tests_sources
   ringdb.cpp
   wallet_checkpoints.cpp
   wallet_storage.cpp
+  wallet_height_estimate.cpp
   wipeable_string.cpp
   is_hdd.cpp
   aligned.cpp

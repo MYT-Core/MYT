@@ -55,7 +55,7 @@
 // advance which version they will stop working with
 // Don't go over 32767 for any of these
 #define WALLET_RPC_VERSION_MAJOR 1
-#define WALLET_RPC_VERSION_MINOR 29
+#define WALLET_RPC_VERSION_MINOR 32
 #define MAKE_WALLET_RPC_VERSION(major,minor) (((major)<<16)|(minor))
 #define WALLET_RPC_VERSION MAKE_WALLET_RPC_VERSION(WALLET_RPC_VERSION_MAJOR, WALLET_RPC_VERSION_MINOR)
 namespace tools
@@ -706,6 +706,21 @@ namespace wallet_rpc
 
   struct COMMAND_RPC_DESCRIBE_TRANSFER
   {
+    struct source
+    {
+      uint64_t amount;
+      uint64_t global_index;
+      bool rct;
+      std::string pubkey;
+
+      BEGIN_KV_SERIALIZE_MAP()
+        KV_SERIALIZE(amount)
+        KV_SERIALIZE(global_index)
+        KV_SERIALIZE(rct)
+        KV_SERIALIZE(pubkey)
+      END_KV_SERIALIZE_MAP()
+    };
+
     struct recipient
     {
       std::string address;
@@ -723,11 +738,13 @@ namespace wallet_rpc
       uint64_t amount_out;
       uint32_t ring_size;
       uint64_t unlock_time;
+      std::list<source> sources;
       std::list<recipient> recipients;
       std::string payment_id;
       uint64_t change_amount;
       std::string change_address;
       uint64_t fee;
+      uint64_t weight;
       uint32_t dummy_outputs;
       std::string extra;
 
@@ -736,11 +753,13 @@ namespace wallet_rpc
         KV_SERIALIZE(amount_out)
         KV_SERIALIZE(ring_size)
         KV_SERIALIZE(unlock_time)
+        KV_SERIALIZE(sources)
         KV_SERIALIZE(recipients)
         KV_SERIALIZE(payment_id)
         KV_SERIALIZE(change_amount)
         KV_SERIALIZE(change_address)
         KV_SERIALIZE(fee)
+        KV_SERIALIZE_OPT(weight, (uint64_t)0)
         KV_SERIALIZE(dummy_outputs)
         KV_SERIALIZE(extra)
       END_KV_SERIALIZE_MAP()
@@ -2447,9 +2466,11 @@ namespace wallet_rpc
     struct request_t
     {
       std::vector<std::string> info;
+      bool refresh_after_import;
 
       BEGIN_KV_SERIALIZE_MAP()
         KV_SERIALIZE(info)
+        KV_SERIALIZE_OPT(refresh_after_import, true)
       END_KV_SERIALIZE_MAP()
     };
     typedef epee::misc_utils::struct_init<request_t> request;
@@ -2460,24 +2481,6 @@ namespace wallet_rpc
 
       BEGIN_KV_SERIALIZE_MAP()
         KV_SERIALIZE(n_outputs)
-      END_KV_SERIALIZE_MAP()
-    };
-    typedef epee::misc_utils::struct_init<response_t> response;
-  };
-
-  struct COMMAND_RPC_FINALIZE_MULTISIG
-  {
-    // NOP
-    struct request_t
-    {
-      BEGIN_KV_SERIALIZE_MAP()
-      END_KV_SERIALIZE_MAP()
-    };
-    typedef epee::misc_utils::struct_init<request_t> request;
-
-    struct response_t
-    {
-      BEGIN_KV_SERIALIZE_MAP()
       END_KV_SERIALIZE_MAP()
     };
     typedef epee::misc_utils::struct_init<response_t> response;

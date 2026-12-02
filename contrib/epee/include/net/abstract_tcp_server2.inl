@@ -35,6 +35,7 @@
 #include <boost/asio/post.hpp>
 #include <boost/foreach.hpp>
 #include <boost/uuid/random_generator.hpp>
+#include <boost/uuid/uuid_io.hpp>
 #include <boost/chrono.hpp>
 #include <boost/utility/value_init.hpp>
 #include <boost/asio/bind_executor.hpp>
@@ -173,7 +174,7 @@ namespace net_utils
       return;
     m_state.timers.general.wait_expire = true;
     auto self = connection<T>::shared_from_this();
-    m_timers.general.async_wait([this, self](const ec_t & ec){
+    auto on_wait = [this, self] {
       std::lock_guard<std::mutex> guard(m_state.lock);
       m_state.timers.general.wait_expire = false;
       if (m_state.timers.general.cancel_expire) {
@@ -191,6 +192,9 @@ namespace net_utils
         interrupt();
       else if (m_state.status == status_t::INTERRUPTED)
         terminate();
+    };
+    m_timers.general.async_wait([this, self, on_wait](const ec_t & ec){
+      boost::asio::post(m_strand, on_wait);
     });
   }
 
@@ -244,27 +248,7 @@ namespace net_utils
               )
             ) {
               m_state.ssl.enabled = false;
-              m_state.socket.handle_read = true;
-              boost::asio::post(
-                connection_basic::strand_,
-                [this, self, bytes_transferred]{
-                  bool success = m_handler.handle_recv(
-                    reinterpret_cast<char *>(m_state.data.read.buffer.data()),
-                    bytes_transferred
-                  );
-                  std::lock_guard<std::mutex> guard(m_state.lock);
-                  m_state.socket.handle_read = false;
-                  if (m_state.status == status_t::INTERRUPTED)
-                    on_interrupted();
-                  else if (m_state.status == status_t::TERMINATING)
-                    on_terminating();
-                  else if (!success)
-                    interrupt();
-                  else {
-                    start_read();
-                  }
-                }
-              );
+              handle_read(bytes_transferred);
             }
             else {
               m_state.ssl.detected = true;
@@ -324,7 +308,7 @@ namespace net_utils
   void connection<T>::start_read()
   {
     if (m_state.timers.throttle.in.wait_expire || m_state.socket.wait_read ||
-      m_state.socket.handle_read
+      m_state.socket.handle_read || m_state.socket.shutdown_read
     ) {
       return;
     }
@@ -348,7 +332,7 @@ namespace net_utils
       if (duration > duration_t{}) {
         m_timers.throttle.in.expires_after(duration);
         m_state.timers.throttle.in.wait_expire = true;
-        m_timers.throttle.in.async_wait([this, self](const ec_t &ec){
+        auto on_wait = [this, self](const ec_t &ec){
           std::lock_guard<std::mutex> guard(m_state.lock);
           m_state.timers.throttle.in.wait_expire = false;
           if (m_state.timers.throttle.in.cancel_expire) {
@@ -357,8 +341,16 @@ namespace net_utils
           }
           else if (ec.value())
             interrupt();
-          else
+        };
+        m_timers.throttle.in.async_wait([this, self, on_wait](const ec_t &ec){
+          std::lock_guard<std::mutex> guard(m_state.lock);
+          const bool error_status = m_state.timers.throttle.in.cancel_expire || ec.value();
+          if (error_status)
+            boost::asio::post(m_strand, std::bind(on_wait, ec));
+          else {
+            m_state.timers.throttle.in.wait_expire = false;
             start_read();
+          }
         });
         return;
       }
@@ -394,33 +386,7 @@ namespace net_utils
           m_conn_context.m_recv_cnt += bytes_transferred;
           start_timer(get_timeout_from_bytes_read(bytes_transferred), true);
         }
-
-        // Post handle_recv to a separate `strand_`, distinct from `m_strand`
-        // which is listening for reads/writes. This avoids a circular dep.
-        // handle_recv can queue many writes, and `m_strand` will process those
-        // writes until the connection terminates without deadlocking waiting
-        // for handle_recv.
-        m_state.socket.handle_read = true;
-        boost::asio::post(
-          connection_basic::strand_,
-          [this, self, bytes_transferred]{
-            bool success = m_handler.handle_recv(
-              reinterpret_cast<char *>(m_state.data.read.buffer.data()),
-              bytes_transferred
-            );
-            std::lock_guard<std::mutex> guard(m_state.lock);
-            m_state.socket.handle_read = false;
-            if (m_state.status == status_t::INTERRUPTED)
-              on_interrupted();
-            else if (m_state.status == status_t::TERMINATING)
-              on_terminating();
-            else if (!success)
-              interrupt();
-            else {
-              start_read();
-            }
-          }
-        );
+        handle_read(bytes_transferred);
       }
     };
     if (!m_state.ssl.enabled)
@@ -444,6 +410,65 @@ namespace net_utils
           );
         }
       );
+  }
+
+  template<typename T>
+  void connection<T>::handle_read(size_t bytes_transferred)
+  {
+    // Post handle_recv to a separate `strand_`, distinct from `m_strand`
+    // which is listening for reads/writes. This avoids a circular dep.
+    // handle_recv can queue many writes, and `m_strand` will process those
+    // writes until the connection terminates without deadlocking waiting
+    // for handle_recv.
+    m_state.socket.handle_read = true;
+    auto self = connection<T>::shared_from_this();
+    boost::asio::post(
+      connection_basic::strand_,
+      [this, self, bytes_transferred]{
+        bool success = false;
+        TRY_ENTRY();
+        success = m_handler.handle_recv(
+          reinterpret_cast<char *>(m_state.data.read.buffer.data()),
+          bytes_transferred
+        );
+        CATCH_ENTRY_SWALLOW_EX("m_handler.handle_recv");
+        std::lock_guard<std::mutex> guard(m_state.lock);
+        const bool error_status = m_state.status == status_t::INTERRUPTED
+            || m_state.status == status_t::TERMINATING
+            || !success;
+        if (!error_status) {
+          m_state.socket.handle_read = false;
+          start_read();
+          return;
+        }
+        boost::asio::post(
+          m_strand,
+          [this, self, success]{
+            // expect error_status == true
+            std::lock_guard<std::mutex> guard(m_state.lock);
+            m_state.socket.handle_read = false;
+            if (m_state.status == status_t::INTERRUPTED)
+              on_interrupted();
+            else if (m_state.status == status_t::TERMINATING)
+              on_terminating();
+            else if (!success) {
+              ec_t ec;
+              if (m_state.socket.wait_write) {
+                // Allow the already queued writes time to finish, but no more new reads
+                connection_basic::socket_.next_layer().shutdown(
+                  socket_t::shutdown_receive,
+                  ec
+                );
+                m_state.socket.shutdown_read = true;
+              }
+              if (!m_state.socket.wait_write || ec.value()) {
+                interrupt();
+              }
+            }
+          }
+        );
+      }
+    );
   }
 
   template<typename T>
@@ -477,7 +502,7 @@ namespace net_utils
       if (duration > duration_t{}) {
         m_timers.throttle.out.expires_after(duration);
         m_state.timers.throttle.out.wait_expire = true;
-        m_timers.throttle.out.async_wait([this, self](const ec_t &ec){
+        auto on_wait = [this, self](const ec_t &ec){
           std::lock_guard<std::mutex> guard(m_state.lock);
           m_state.timers.throttle.out.wait_expire = false;
           if (m_state.timers.throttle.out.cancel_expire) {
@@ -486,9 +511,18 @@ namespace net_utils
           }
           else if (ec.value())
             interrupt();
-          else
+        };
+        m_timers.throttle.out.async_wait([this, self, on_wait](const ec_t &ec){
+          std::lock_guard<std::mutex> guard(m_state.lock);
+          const bool error_status = m_state.timers.throttle.out.cancel_expire || ec.value();
+          if (error_status)
+            boost::asio::post(m_strand, std::bind(on_wait, ec));
+          else {
+            m_state.timers.throttle.out.wait_expire = false;
             start_write();
+          }
         });
+        return;
       }
     }
 
@@ -535,7 +569,12 @@ namespace net_utils
         m_state.data.write.total_bytes -=
           std::min(m_state.data.write.total_bytes, byte_count);
         m_state.condition.notify_all();
-        start_write();
+        if (m_state.data.write.queue.empty() && m_state.socket.shutdown_read) {
+          // All writes have been sent and reads shutdown already, connection can be closed
+          interrupt();
+        } else {
+          start_write();
+        }
       }
     };
     if (!m_state.ssl.enabled)
@@ -704,6 +743,7 @@ namespace net_utils
     }
     else
       m_state.status = status_t::WASTED;
+    m_state.condition.notify_all();
   }
 
   template<typename T>
@@ -762,6 +802,18 @@ namespace net_utils
       m_state.socket.connected = false;
     }
     m_state.status = status_t::WASTED;
+    m_state.condition.notify_all();
+  }
+
+  template<typename T>
+  void connection<T>::terminate_async()
+  {
+    // synchronize with intermediate writes on `m_strand`
+    auto self = connection<T>::shared_from_this();
+    boost::asio::post(m_strand, [this, self] {
+      std::lock_guard<std::mutex> guard(m_state.lock);
+      terminate();
+    });
   }
 
   template<typename T>
@@ -774,7 +826,8 @@ namespace net_utils
       return false;
 
     // Wait for the write queue to fall below the max. If it doesn't after a
-    // randomized delay, drop the connection.
+    // randomized delay, drop the connection. P2P senders fail fast instead of
+    // parking an io_context worker thread here.
     auto wait_consume = [this] {
       auto random_delay = []{
         using engine = std::mt19937;
@@ -798,6 +851,12 @@ namespace net_utils
       if (m_state.data.write.queue.size() <= ABSTRACT_SERVER_SEND_QUE_MAX_COUNT &&
           m_state.data.write.total_bytes <= static_cast<shared_state&>(connection_basic::get_state()).response_soft_limit)
         return true;
+
+      if (m_connection_type == e_connection_type_P2P) {
+        MWARNING("Connection " << m_conn_context.m_connection_id << " tripped write limit, terminating");
+        terminate_async();
+        return false;
+      }
       m_state.data.write.wait_consume = true;
       bool success = m_state.condition.wait_for(
         m_state.lock,
@@ -816,12 +875,7 @@ namespace net_utils
       );
       m_state.data.write.wait_consume = false;
       if (!success) {
-        // synchronize with intermediate writes on `m_strand`
-        auto self = connection<T>::shared_from_this();
-        boost::asio::post(m_strand, [this, self] {
-          std::lock_guard<std::mutex> guard(m_state.lock);
-          terminate();
-        });
+        terminate_async();
         return false;
       }
       else
@@ -841,7 +895,11 @@ namespace net_utils
     };
     if (!wait_sender())
       return false;
-    constexpr size_t CHUNK_SIZE = 32 * 1024;
+    /* CHUNK_SIZE indirectly caps outgoing to 128 * 1024 * 1000
+     (ABSTRACT_SERVER_SEND_QUE_MAX_COUNT). The "soft" limit total is currently
+     100 MiB (ABSTRACT_SERVER_SEND_QUE_MAX_BYTES_DEFAULT). These values will
+     need to be re-visited alongside block limit increases. */
+    constexpr size_t CHUNK_SIZE = 128 * 1024;
     if (m_connection_type == e_connection_type_RPC ||
       message.size() <= 2 * CHUNK_SIZE
     ) {
@@ -853,13 +911,19 @@ namespace net_utils
       start_write();
     }
     else {
+      std::size_t soft_limit = 0;
+      const epee::misc_utils::auto_scope_leave_caller scope_exit_handler =
+        epee::misc_utils::create_scope_leave_handler([&soft_limit, this] {
+          m_state.data.write.total_bytes += soft_limit;
+        });
+
       while (!message.empty()) {
         if (!wait_consume())
           return false;
         m_state.data.write.queue.emplace_front(
           message.take_slice(CHUNK_SIZE)
         );
-        m_state.data.write.total_bytes += m_state.data.write.queue.front().size();
+        soft_limit += m_state.data.write.queue.front().size();
         start_write();
       }
     }
@@ -915,14 +979,16 @@ namespace net_utils
 
     ec_t ec;
     #if !defined(_WIN32) || !defined(__i686)
-    connection_basic::socket_.next_layer().set_option(
-      boost::asio::detail::socket_option::integer<IPPROTO_IP, IP_TOS>{
-        connection_basic::get_tos_flag()
-      },
-      ec
-    );
-    if (ec.value())
-      return false;
+    if (real_remote->get_type_id() == ipv4_network_address::get_type_id()) {
+      connection_basic::socket_.next_layer().set_option(
+        boost::asio::detail::socket_option::integer<IPPROTO_IP, IP_TOS>{
+          connection_basic::get_tos_flag()
+        },
+        ec
+      );
+      if (ec.value())
+        return false;
+    }
     #endif
     connection_basic::socket_.next_layer().set_option(
       boost::asio::ip::tcp::no_delay{false},
@@ -1072,9 +1138,9 @@ namespace net_utils
   }
 
   template<typename T>
-  bool connection<T>::cancel()
+  bool connection<T>::cancel(const bool wait_for_shutdown)
   {
-    return close();
+    return close(wait_for_shutdown);
   }
 
   template<typename T>
@@ -1090,13 +1156,41 @@ namespace net_utils
   }
 
   template<typename T>
-  bool connection<T>::close()
+  bool connection<T>::close(const bool wait_for_shutdown)
   {
     std::lock_guard<std::mutex> guard(m_state.lock);
-    if (m_state.status != status_t::RUNNING)
+    if (m_state.status == status_t::TERMINATED || m_state.status == status_t::WASTED)
+      return true;
+    if (!wait_for_shutdown && m_state.status != status_t::RUNNING)
       return false;
-    terminate();
-    return true;
+    terminate_async();
+
+    // Sometimes we do *not* want to wait for the connection to shut down because for example handle_recv might try to
+    // close the connection when handling a request. But handle_recv can't complete the shutdown sequence because
+    // handle_read is set to true. So, in that case we call terminate_async and return here.
+    if (!wait_for_shutdown)
+      return true;
+
+    // Sometimes we *do* want to wait for the connection to shut down for example when stopping the server. When
+    // stopping the server, we don't want the io_context to stop before the shutdown sequence completes, since we
+    // execute terminate inside m_strand. So we wait for the connection's shutdown sequence to complete before stopping
+    // the io_context.
+    MDEBUG("Waiting for connection " << m_conn_context.m_connection_id << " to shutdown, current state: " << m_state.status);
+    const bool shutdown = m_state.condition.wait_for(
+      m_state.lock,
+      std::chrono::seconds(5),
+      [this]{
+        return (
+          m_state.status == status_t::TERMINATED || m_state.status == status_t::WASTED
+        );
+      }
+    );
+    if (shutdown)
+      MDEBUG("Shut down connection " << m_conn_context.m_connection_id);
+    else
+      MERROR("Connection " << m_conn_context.m_connection_id << " did not shut down");
+
+    return shutdown;
   }
 
   template<typename T>
@@ -1122,7 +1216,9 @@ namespace net_utils
     auto self = connection<T>::shared_from_this();
     ++m_state.protocol.wait_callback;
     boost::asio::post(connection_basic::strand_, [this, self]{
+      TRY_ENTRY();
       m_handler.handle_qued_callback();
+      CATCH_ENTRY_SWALLOW_EX("m_handler.handle_qued_callback");
       std::lock_guard<std::mutex> guard(m_state.lock);
       --m_state.protocol.wait_callback;
       if (m_state.status == status_t::INTERRUPTED)
@@ -1142,16 +1238,13 @@ namespace net_utils
   template<typename T>
   bool connection<T>::add_ref()
   {
-    try {
-      auto self = connection<T>::shared_from_this();
-      std::lock_guard<std::mutex> guard(m_state.lock);
-      this->self = std::move(self);
-      ++m_state.protocol.reference_counter;
-      return true;
-    }
-    catch (boost::bad_weak_ptr &exception) {
+    auto self = connection<T>::weak_from_this().lock();
+    if (!self)
       return false;
-    }
+    std::lock_guard<std::mutex> guard(m_state.lock);
+    this->self = std::move(self);
+    ++m_state.protocol.reference_counter;
+    return true;
   }
 
   template<typename T>
@@ -1211,7 +1304,7 @@ namespace net_utils
   template<class t_protocol_handler>
   boosted_tcp_server<t_protocol_handler>::~boosted_tcp_server()
   {
-    this->send_stop_signal();
+    send_stop_signal();
     timed_wait_server_stop(10000);
   }
   //---------------------------------------------------------------------------------
@@ -1502,20 +1595,55 @@ namespace net_utils
   }
   //---------------------------------------------------------------------------------
   template<class t_protocol_handler>
-  void boosted_tcp_server<t_protocol_handler>::send_stop_signal()
+  bool boosted_tcp_server<t_protocol_handler>::mark_stop_signal_sent()
   {
-    m_stop_signal_sent = true;
+    if (m_stop_signal_sent.exchange(true))
+    {
+      MDEBUG("Stop signal already sent");
+      return false;
+    }
     typename connection<t_protocol_handler>::shared_state *state = static_cast<typename connection<t_protocol_handler>::shared_state*>(m_state.get());
     state->stop_signal_sent = true;
-    TRY_ENTRY();
-    connections_mutex.lock();
-    for (auto &c: connections_)
+    return true;
+  }
+  //---------------------------------------------------------------------------------
+  template<class t_protocol_handler>
+  void boosted_tcp_server<t_protocol_handler>::close_server_connections()
+  {
+    decltype(connections_) connections;
     {
-      c->cancel();
+      boost::unique_lock<boost::mutex> lock(connections_mutex);
+      connections.swap(connections_);
     }
-    connections_.clear();
-    connections_mutex.unlock();
+
+    for (auto &c: connections)
+    {
+      c->cancel(true/*wait_for_shutdown*/);
+    }
+  }
+  //---------------------------------------------------------------------------------
+  template<class t_protocol_handler>
+  void boosted_tcp_server<t_protocol_handler>::stop_io_context()
+  {
+    {
+      boost::unique_lock<boost::mutex> lock(connections_mutex);
+      if (!connections_.empty())
+      {
+        MERROR("Stopping io_context with " << connections_.size() << " server-owned connections still open");
+      }
+    }
+    MDEBUG("Stopping io_context");
     io_context_.stop();
+  }
+  //---------------------------------------------------------------------------------
+  template<class t_protocol_handler>
+  void boosted_tcp_server<t_protocol_handler>::send_stop_signal()
+  {
+    TRY_ENTRY();
+    if (!mark_stop_signal_sent())
+      return;
+    close_server_connections();
+    stop_io_context();
     CATCH_ENTRY_L0("boosted_tcp_server<t_protocol_handler>::send_stop_signal()", void());
   }
   //---------------------------------------------------------------------------------
