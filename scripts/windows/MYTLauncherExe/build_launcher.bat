@@ -4,8 +4,8 @@ setlocal
 where dotnet >nul 2>nul
 if errorlevel 1 (
   echo [ERROR] dotnet SDK not found.
-  echo Install .NET 8 SDK from:
-  echo https://dotnet.microsoft.com/en-us/download/dotnet/8.0
+  echo Install .NET 10 SDK from:
+  echo https://dotnet.microsoft.com/en-us/download/dotnet/10.0
   exit /b 1
 )
 

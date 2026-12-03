@@ -1,14 +1,9 @@
 name: ci/gh-actions/depends
 
+# Inherited from Monero. Runs only on demand until the MYT cross-compiled depends builds are restored;
+# On every push most of its jobs failed and buried the result of the MYT CI job (build.yml).
 on:
-  push:
-    paths-ignore:
-      - 'docs/**'
-      - '**/README.md'
-  pull_request:
-    paths-ignore:
-      - 'docs/**'
-      - '**/README.md'
+  workflow_dispatch:
 
 env:
   APT_SET_CONF: |

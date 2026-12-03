@@ -12,6 +12,22 @@ SOURCE_DIR="${2:-$(pwd)}"
 DEPENDS_JOBS="${3:-4}"
 BUILD_JOBS="${4:-4}"
 
+# The version ends up in file names that are deleted and recreated below, so only
+# accept plain version strings such as v1.1.1-mainnet.
+if [[ ! "${VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+  echo "Invalid version '${VERSION}' (expected e.g. v1.1.1-mainnet)"
+  exit 1
+fi
+if [[ ! "${DEPENDS_JOBS}" =~ ^[0-9]+$ || ! "${BUILD_JOBS}" =~ ^[0-9]+$ ]]; then
+  echo "Job counts must be numbers"
+  exit 1
+fi
+SOURCE_DIR="$(cd "${SOURCE_DIR}" && pwd -P)"
+if [[ ! -f "${SOURCE_DIR}/CMakeLists.txt" || ! -d "${SOURCE_DIR}/contrib/depends" ]]; then
+  echo "Not a MYT source tree: ${SOURCE_DIR}"
+  exit 1
+fi
+
 HOST="x86_64-w64-mingw32"
 DEPENDS_DIR="${SOURCE_DIR}/contrib/depends"
 BUILD_DIR="${SOURCE_DIR}/build-win64-release"
@@ -52,7 +68,7 @@ cp "${BUILD_DIR}/bin/myt-wallet-rpc.exe" "${BIN_DIR}/"
 LAUNCHER_EXE="${SOURCE_DIR}/scripts/windows/MYTLauncherExe/publish/MYTLauncher.exe"
 if [[ ! -f "${LAUNCHER_EXE}" ]]; then
   echo "Missing launcher: ${LAUNCHER_EXE}"
-  echo "Build it first with scripts/windows/MYTLauncherExe/build_launcher.bat (.NET 8)."
+  echo "Build it first with scripts/windows/MYTLauncherExe/build_launcher.bat (.NET 10)."
   exit 1
 fi
 # The launcher must be newer than every one of its source files (Program.cs, MainForm.cs,
@@ -80,6 +96,8 @@ Binaries:
 Verify integrity using SHA256SUMS.txt and signature file.
 README
 
+# zip -r adds to an existing archive, so make sure there is none.
+rm -f "${ZIP_PATH}"
 (
   cd "${OUTPUT_DIR}"
   zip -r "myt-${VERSION}-win64.zip" "myt-${VERSION}-win64" >/dev/null

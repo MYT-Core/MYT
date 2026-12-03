@@ -274,12 +274,15 @@ namespace cryptonote
   //-----------------------------------------------------------------------------------------------
   bool core::update_checkpoints(const bool skip_dns /* = false */)
   {
-    if (m_nettype != MAINNET || m_disable_dns_checkpoints) return true;
+    if (m_nettype != MAINNET) return true;
 
     if (m_checkpoints_updating.test_and_set()) return true;
 
+    // --disable-dns-checkpoints only skips the DNS lookup. The compiled and JSON
+    // checkpoints are still checked against the local chain, so a database that
+    // conflicts with them is rolled back at startup.
     bool res = true;
-    if (!skip_dns && time(NULL) - m_last_dns_checkpoints_update >= 3600)
+    if (!skip_dns && !m_disable_dns_checkpoints && time(NULL) - m_last_dns_checkpoints_update >= 3600)
     {
       res = m_blockchain_storage.update_checkpoints(m_checkpoints_path, true);
       m_last_dns_checkpoints_update = time(NULL);

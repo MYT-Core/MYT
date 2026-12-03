@@ -4635,13 +4635,14 @@ void Blockchain::check_against_checkpoints(const checkpoints& points, bool enfor
   const auto& pts = points.get_points();
   bool stop_batch;
 
-  CRITICAL_REGION_LOCAL(m_blockchain_lock);
+  CRITICAL_REGION_LOCAL(m_tx_pool);
+  CRITICAL_REGION_LOCAL1(m_blockchain_lock);
   stop_batch = m_db->batch_start();
-  const uint64_t blockchain_height = m_db->height();
   for (const auto& pt : pts)
   {
     // if the checkpoint is for a block we don't have yet, move on
-    if (pt.first >= blockchain_height)
+    // (read the height each time: a rollback below shortens the chain)
+    if (pt.first >= m_db->height())
     {
       continue;
     }
@@ -4651,13 +4652,20 @@ void Blockchain::check_against_checkpoints(const checkpoints& points, bool enfor
       // if asked to enforce checkpoints, roll back to a couple of blocks before the checkpoint
       if (enforce)
       {
-        LOG_ERROR("Local blockchain failed to pass a checkpoint, rolling back!");
+        if (pt.first < 2)
+        {
+          LOG_ERROR("Local blockchain does not match the genesis checkpoint. Delete the blockchain database and sync from scratch.");
+          break;
+        }
+        LOG_ERROR("Local blockchain failed to pass the checkpoint at height " << pt.first << ", rolling back!");
         std::list<block> empty;
         rollback_blockchain_switching(empty, pt.first - 2);
+        // every later checkpoint is above the new top of the chain
+        break;
       }
       else
       {
-        LOG_ERROR("WARNING: local blockchain failed to pass a MoneroPulse checkpoint, and you could be on a fork. You should either sync up from scratch, OR download a fresh blockchain bootstrap, OR enable checkpoint enforcing with the --enforce-dns-checkpointing command-line option");
+        LOG_ERROR("WARNING: local blockchain failed to pass the checkpoint at height " << pt.first << ", and you could be on a fork. Sync from scratch or restart the daemon so the compiled checkpoints are enforced.");
       }
     }
   }

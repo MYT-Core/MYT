@@ -11,13 +11,20 @@ premine, no ICO, no team allocation).
 
 ## Current release
 
-[`v1.1.0-mainnet`](https://github.com/MYT-Core/MYT/releases/tag/v1.1.0-mainnet) is a
-security update without consensus changes: the security fixes of upstream Monero
-up to v0.18.5.4, RandomX v1.2.3 and mainnet checkpoints every 10,000 blocks.
+[`v1.1.1-mainnet`](https://github.com/MYT-Core/MYT/releases/tag/v1.1.1-mainnet) is a
+maintenance and security update without consensus changes. It builds on
+`v1.1.0-mainnet` (the security fixes of upstream Monero up to v0.18.5.4, RandomX
+v1.2.3 and mainnet checkpoints every 10,000 blocks) and adds:
+
+- the compiled checkpoints are checked against the local chain at every start,
+  also with `--disable-dns-checkpoints` (the Windows launcher's default)
+- wallets created offline with `v1.0.3-mainnet` or older, whose start height lies
+  above the chain, find their incoming payments again
+- OpenSSL 3.5.9 and Unbound 1.26.1 in the Windows build, launcher on .NET 10 LTS
 
 To update a node, stop `mytd`, replace the binaries and start it again. No resync
-is needed. Nodes and miners still on `v1.0.3-mainnet` keep working: both versions
-accept each other's blocks and transactions.
+is needed. Nodes and miners still on `v1.0.3-mainnet` or `v1.1.0-mainnet` keep
+working: all three versions accept each other's blocks and transactions.
 
 ## Network
 
@@ -71,6 +78,12 @@ sha256sum -c SHA256SUMS.txt
 Only run a binary if `gpg --verify` reports a good signature from the
 fingerprint above and its checksum reports `OK`. Releases before
 `v1.0.3-mainnet` publish SHA-256 checksums only.
+
+## Tests
+
+`tests/myt/` holds the MYT-specific tests: a regtest smoke test, a mixed-version
+network test that runs a previous release and a new build side by side, and the
+unit test runner used by CI. See [tests/myt/README.md](tests/myt/README.md).
 
 ## Solo mining
 

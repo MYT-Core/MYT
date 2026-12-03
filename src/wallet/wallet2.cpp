@@ -3026,6 +3026,36 @@ bool wallet2::should_skip_block(const cryptonote::block &b, uint64_t height) con
   return !(b.timestamp + 60*60*24 > m_account.get_createtime() && height >= m_refresh_from_block_height && height >= m_skip_to_height);
 }
 //----------------------------------------------------------------------------------------------------
+void wallet2::fix_refresh_height_above_chain()
+{
+  // MYT Core 1.0.3 and older estimated the start height of a wallet created without a
+  // daemon connection from Monero's chain parameters, millions of blocks above the MYT
+  // chain. Blocks below the start height are not scanned, so such a wallet would miss
+  // every incoming payment. A start height above the chain is never correct: lower it
+  // to 0, and if the wallet has already skipped blocks without finding anything, scan
+  // them again.
+  if (m_refresh_from_block_height == 0 || m_background_syncing)
+    return;
+  if (m_refresh_from_block_height <= m_blockchain.size())
+    return;
+  std::string err;
+  const uint64_t daemon_height = get_daemon_blockchain_height(err);
+  if (!err.empty() || daemon_height == 0)
+    return;
+  const uint64_t target_height = get_daemon_blockchain_target_height(err);
+  if (!err.empty() || target_height > daemon_height)
+    return; // the daemon is still syncing, try again on a later refresh
+  static const uint64_t margin = 86400 / DIFFICULTY_TARGET_V2; // one day of blocks
+  if (m_refresh_from_block_height <= daemon_height + margin)
+    return;
+
+  MWARNING("Wallet start height " << m_refresh_from_block_height << " is above the daemon height "
+      << daemon_height << ", scanning from height 0 instead");
+  m_refresh_from_block_height = 0;
+  if (m_blockchain.size() > 1 && m_transfers.empty() && m_unconfirmed_txs.empty())
+    clear_soft();
+}
+//----------------------------------------------------------------------------------------------------
 void wallet2::process_new_blockchain_entry(const cryptonote::block& b, const cryptonote::block_complete_entry& bche, const parsed_block &parsed_block, const crypto::hash& bl_id, uint64_t height, const std::vector<tx_cache_data> &tx_cache_data, size_t tx_cache_data_offset, std::map<std::pair<uint64_t, uint64_t>, size_t> *output_tracker_cache)
 {
   THROW_WALLET_EXCEPTION_IF(bche.txs.size() + 1 != parsed_block.o_indices.indices.size(), error::wallet_internal_error,
@@ -4110,6 +4140,8 @@ void wallet2::refresh(bool trusted_daemon, uint64_t start_height, uint64_t & blo
   bool refreshed = false;
   std::shared_ptr<std::map<std::pair<uint64_t, uint64_t>, size_t>> output_tracker_cache;
   hw::device &hwdev = m_account.get_device();
+
+  fix_refresh_height_above_chain();
 
   // pull the first set of blocks
   get_short_chain_history(short_chain_history, (m_first_refresh_done || trusted_daemon) ? 1 : FIRST_REFRESH_GRANULARITY);

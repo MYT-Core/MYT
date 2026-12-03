@@ -8,7 +8,8 @@ Classic, simple Windows Forms launcher for MYT binaries:
 
 ## Build on Windows
 
-1. Install .NET 8 SDK.
+1. Install the .NET 10 SDK (LTS). The launcher is published self-contained, so
+   users do not need .NET installed.
 2. Run:
 
 ```bat
