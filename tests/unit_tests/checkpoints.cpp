@@ -41,6 +41,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <vector>
 
 #include "checkpoints/checkpoints.cpp"
 #include "cryptonote_basic/cryptonote_format_utils.h"
@@ -102,8 +103,38 @@ namespace
 
 TEST(checkpoints_default_tables, mainnet_genesis_is_unchanged)
 {
-  expect_genesis_only(MAINNET, MAINNET_GENESIS_HASH);
+  const checkpoints points = default_checkpoints(MAINNET);
+  ASSERT_FALSE(points.get_points().empty());
+  EXPECT_EQ(0, points.get_points().begin()->first);
+  EXPECT_EQ(parse_hash(MAINNET_GENESIS_HASH), points.get_points().begin()->second);
+  EXPECT_EQ(difficulty_type{1}, points.get_difficulty_points().at(0));
   EXPECT_EQ(parse_hash(MAINNET_GENESIS_HASH), generated_genesis_hash(MAINNET));
+}
+
+// Since v1.1.0 mainnet carries a checkpoint every 10,000 blocks up to 350,000.
+TEST(checkpoints_default_tables, mainnet_table_is_regular_and_monotonic)
+{
+  const checkpoints points = default_checkpoints(MAINNET);
+  const auto &hashes = points.get_points();
+  const auto &difficulties = points.get_difficulty_points();
+
+  ASSERT_EQ(36, hashes.size());
+  ASSERT_EQ(36, difficulties.size());
+  uint64_t expected_height = 0;
+  difficulty_type previous_difficulty = 0;
+  std::vector<crypto::hash> seen;
+  for (const auto &point : hashes)
+  {
+    EXPECT_EQ(expected_height, point.first);
+    expected_height += 10000;
+    const difficulty_type difficulty = difficulties.at(point.first);
+    EXPECT_GT(difficulty, previous_difficulty);
+    previous_difficulty = difficulty;
+    EXPECT_EQ(seen.end(), std::find(seen.begin(), seen.end(), point.second));
+    seen.push_back(point.second);
+  }
+  EXPECT_EQ(350000, points.get_max_height());
+  EXPECT_EQ(parse_hash("3cc502d42c34e7eae3e6ef4cd603bd317ed5184c1ef78f1c2cb3f0450d701980"), hashes.at(350000));
 }
 
 TEST(checkpoints_default_tables, testnet_contains_only_myt_genesis)
@@ -160,13 +191,22 @@ TEST(checkpoints_default_tables, mutated_genesis_hash_is_rejected)
 
 TEST(checkpoints_default_tables, genesis_only_checkpoint_zone_is_exact)
 {
-  for (const network_type nettype : {MAINNET, TESTNET, STAGENET})
+  for (const network_type nettype : {TESTNET, STAGENET})
   {
     const checkpoints points = default_checkpoints(nettype);
     EXPECT_TRUE(points.is_in_checkpoint_zone(0));
     EXPECT_FALSE(points.is_in_checkpoint_zone(1));
     EXPECT_FALSE(points.is_in_checkpoint_zone(std::numeric_limits<uint64_t>::max()));
   }
+}
+
+TEST(checkpoints_default_tables, mainnet_checkpoint_zone_ends_at_last_checkpoint)
+{
+  const checkpoints points = default_checkpoints(MAINNET);
+  EXPECT_TRUE(points.is_in_checkpoint_zone(0));
+  EXPECT_TRUE(points.is_in_checkpoint_zone(350000));
+  EXPECT_FALSE(points.is_in_checkpoint_zone(350001));
+  EXPECT_FALSE(points.is_in_checkpoint_zone(std::numeric_limits<uint64_t>::max()));
 }
 
 TEST(checkpoints_default_tables, removed_heights_cannot_be_wallet_fast_refresh_anchors)
