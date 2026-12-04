@@ -1076,7 +1076,7 @@ private:
     void decrypt_keys(const crypto::chacha_key &key);
     void decrypt_keys(const epee::wipeable_string &password);
 
-    void set_refresh_from_block_height(uint64_t height) {m_refresh_from_block_height = height;}
+    void set_refresh_from_block_height(uint64_t height) {m_refresh_from_block_height = height; m_attributes.erase(ATTRIBUTE_REFRESH_HEIGHT_REPAIRED);}
     uint64_t get_refresh_from_block_height() const {return m_refresh_from_block_height;}
 
     void explicit_refresh_from_block_height(bool expl) {m_explicit_refresh_from_block_height = expl;}
@@ -1712,6 +1712,9 @@ private:
      * proposed: <client name>.<value name>
      */
     const char* const ATTRIBUTE_DESCRIPTION = "wallet2.description";
+    // Set in the wallet cache when fix_refresh_height_above_chain() lowered the start height,
+    // so the next load (where the password is at hand) can write the fix to the keys file.
+    const char* const ATTRIBUTE_REFRESH_HEIGHT_REPAIRED = "myt.refresh_height_repaired";
     void set_attribute(const std::string &key, const std::string &value);
     bool get_attribute(const std::string &key, std::string &value) const;
 
@@ -1828,6 +1831,7 @@ private:
     void process_new_transaction(const crypto::hash &txid, const cryptonote::transaction& tx, const std::vector<uint64_t> &o_indices, uint64_t height, uint8_t block_version, uint64_t ts, bool miner_tx, bool pool, bool double_spend_seen, const tx_cache_data &tx_cache_data, std::map<std::pair<uint64_t, uint64_t>, size_t> *output_tracker_cache = NULL, bool ignore_callbacks = false);
     bool should_skip_block(const cryptonote::block &b, uint64_t height) const;
     void fix_refresh_height_above_chain();
+    void persist_refresh_height_repair(const epee::wipeable_string& password);
     void process_new_blockchain_entry(const cryptonote::block& b, const cryptonote::block_complete_entry& bche, const parsed_block &parsed_block, const crypto::hash& bl_id, uint64_t height, const std::vector<tx_cache_data> &tx_cache_data, size_t tx_cache_data_offset, std::map<std::pair<uint64_t, uint64_t>, size_t> *output_tracker_cache = NULL);
     detached_blockchain_data detach_blockchain(uint64_t height, std::map<std::pair<uint64_t, uint64_t>, size_t> *output_tracker_cache = NULL);
     void handle_reorg(uint64_t height, std::map<std::pair<uint64_t, uint64_t>, size_t> *output_tracker_cache = NULL);

@@ -3052,8 +3052,38 @@ void wallet2::fix_refresh_height_above_chain()
   MWARNING("Wallet start height " << m_refresh_from_block_height << " is above the daemon height "
       << daemon_height << ", scanning from height 0 instead");
   m_refresh_from_block_height = 0;
+  // The start height lives in the keys file, which a normal store() does not rewrite
+  // (that needs the password). Remember the repair in the cache; the next load writes it
+  // to the keys file, so the wallet is not rescanned from 0 every time it is opened.
+  set_attribute(ATTRIBUTE_REFRESH_HEIGHT_REPAIRED, "1");
   if (m_blockchain.size() > 1 && m_transfers.empty() && m_unconfirmed_txs.empty())
     clear_soft();
+}
+//----------------------------------------------------------------------------------------------------
+void wallet2::persist_refresh_height_repair(const epee::wipeable_string& password)
+{
+  std::string repaired;
+  if (!get_attribute(ATTRIBUTE_REFRESH_HEIGHT_REPAIRED, repaired))
+    return;
+  if (m_refresh_from_block_height <= m_blockchain.size())
+  {
+    // the keys file already holds a start height inside the scanned chain
+    m_attributes.erase(ATTRIBUTE_REFRESH_HEIGHT_REPAIRED);
+    return;
+  }
+  MINFO("Writing the repaired start height (0 instead of " << m_refresh_from_block_height << ") to the keys file");
+  m_refresh_from_block_height = 0;
+  try
+  {
+    if (store_keys(m_keys_file, password, m_watch_only))
+      m_attributes.erase(ATTRIBUTE_REFRESH_HEIGHT_REPAIRED);
+    else
+      MWARNING("Could not write the repaired start height to " << m_keys_file << ", will retry on the next load");
+  }
+  catch (const std::exception &e)
+  {
+    MWARNING("Could not write the repaired start height to " << m_keys_file << ": " << e.what());
+  }
 }
 //----------------------------------------------------------------------------------------------------
 void wallet2::process_new_blockchain_entry(const cryptonote::block& b, const cryptonote::block_complete_entry& bche, const parsed_block &parsed_block, const crypto::hash& bl_id, uint64_t height, const std::vector<tx_cache_data> &tx_cache_data, size_t tx_cache_data_offset, std::map<std::pair<uint64_t, uint64_t>, size_t> *output_tracker_cache)
@@ -6604,6 +6634,9 @@ void wallet2::load(const std::string& wallet_, const epee::wipeable_string& pass
   }
 
   trim_hashchain();
+
+  if (use_fs && !m_is_background_wallet && !m_background_syncing)
+    persist_refresh_height_repair(password);
 
   if (get_num_subaddress_accounts() == 0)
     add_subaddress_account(tr("Primary account"));

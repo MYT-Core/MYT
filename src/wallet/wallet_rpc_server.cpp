@@ -157,6 +157,10 @@ namespace
   const command_line::arg_descriptor<std::size_t> arg_rpc_max_connections_per_private_ip = {"rpc-max-connections-per-private-ip", "Max RPC connections per private and localhost IP permitted", DEFAULT_RPC_MAX_CONNECTIONS_PER_PRIVATE_IP};
   const command_line::arg_descriptor<std::size_t> arg_rpc_max_connections = {"rpc-max-connections", "Max RPC connections permitted", DEFAULT_RPC_MAX_CONNECTIONS};
   const command_line::arg_descriptor<std::size_t> arg_rpc_response_soft_limit = {"rpc-response-soft-limit", "Max response bytes that can be queued, enforced at next response attempt", DEFAULT_RPC_SOFT_LIMIT_SIZE};
+  // Requests are buffered in memory before authentication, so their size must be capped while
+  // reading. 32 MiB leaves room for large import_outputs / cold-signing payloads.
+  constexpr const std::size_t DEFAULT_WALLET_RPC_MAX_REQUEST_SIZE = 32 * 1024 * 1024;
+  const command_line::arg_descriptor<std::size_t> arg_rpc_max_request_size = {"rpc-max-request-size", "Max size in bytes of one RPC request (header and body), enforced while it is read", DEFAULT_WALLET_RPC_MAX_REQUEST_SIZE};
 
   constexpr const char default_rpc_username[] = "monero";
 
@@ -437,9 +441,16 @@ namespace tools
       return false;
     }
 
+    const auto max_request_size = command_line::get_arg(vm, arg_rpc_max_request_size);
+    if (max_request_size == 0)
+    {
+      MFATAL(arg_rpc_max_request_size.name << " must be greater than 0");
+      return false;
+    }
+
     m_net_server.set_threads_prefix("RPC");
     auto rng = [](size_t len, uint8_t *ptr) { return crypto::rand(len, ptr); };
-    return epee::http_server_impl_base<wallet_rpc_server, connection_context>::init(
+    const bool inited = epee::http_server_impl_base<wallet_rpc_server, connection_context>::init(
       rng, std::move(bind_port), std::move(rpc_config->bind_ip),
       std::move(rpc_config->bind_ipv6_address), std::move(rpc_config->use_ipv6), std::move(rpc_config->require_ipv4),
       std::move(rpc_config->access_control_origins), std::move(http_login),
@@ -447,6 +458,9 @@ namespace tools
       max_connections_public, max_connections_private, max_connections,
       command_line::get_arg(vm, arg_rpc_response_soft_limit)
     );
+    // without this the HTTP server would buffer requests of any size before checking the login
+    m_net_server.get_config_object().m_max_content_length = max_request_size;
+    return inited;
   }
   //------------------------------------------------------------------------------------------------------------------------------
   void wallet_rpc_server::check_background_mining()
@@ -5178,6 +5192,7 @@ int main(int argc, char** argv) {
   command_line::add_arg(desc_params, arg_rpc_max_connections_per_private_ip);
   command_line::add_arg(desc_params, arg_rpc_max_connections);
   command_line::add_arg(desc_params, arg_rpc_response_soft_limit);
+  command_line::add_arg(desc_params, arg_rpc_max_request_size);
   command_line::add_arg(hidden_options, daemonizer::arg_non_interactive);
 
   daemonizer::init_options(hidden_options, desc_params);

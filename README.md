@@ -11,20 +11,25 @@ premine, no ICO, no team allocation).
 
 ## Current release
 
-[`v1.1.1-mainnet`](https://github.com/MYT-Core/MYT/releases/tag/v1.1.1-mainnet) is a
-maintenance and security update without consensus changes. It builds on
-`v1.1.0-mainnet` (the security fixes of upstream Monero up to v0.18.5.4, RandomX
-v1.2.3 and mainnet checkpoints every 10,000 blocks) and adds:
+[`v1.1.2-mainnet`](https://github.com/MYT-Core/MYT/releases/tag/v1.1.2-mainnet) is a
+security update without consensus changes. It builds on `v1.1.1-mainnet` (the
+security fixes of upstream Monero up to v0.18.5.4, RandomX v1.2.3, mainnet
+checkpoints every 10,000 blocks checked at every start) and adds:
 
-- the compiled checkpoints are checked against the local chain at every start,
-  also with `--disable-dns-checkpoints` (the Windows launcher's default)
-- wallets created offline with `v1.0.3-mainnet` or older, whose start height lies
-  above the chain, find their incoming payments again
-- OpenSSL 3.5.9 and Unbound 1.26.1 in the Windows build, launcher on .NET 10 LTS
+- `myt-wallet-rpc` limits the size of a request while reading it (new option
+  `--rpc-max-request-size`, default 32 MiB); node and wallet RPC refuse
+  requests with an ambiguous length (repeated or malformed `Content-Length`,
+  any `Transfer-Encoding`)
+- a node whose database does not match the genesis checkpoint stops at start
+  instead of running on a foreign chain
+- the repaired start height of old offline-created wallets is saved, so they
+  are no longer rescanned from block 0 every time they are opened
+- OpenSSL 3.5.10 and Unbound 1.26.2 in the Windows build
 
 To update a node, stop `mytd`, replace the binaries and start it again. No resync
-is needed. Nodes and miners still on `v1.0.3-mainnet` or `v1.1.0-mainnet` keep
-working: all three versions accept each other's blocks and transactions.
+is needed. Nodes and miners still on `v1.0.3-mainnet`, `v1.1.0-mainnet` or
+`v1.1.1-mainnet` keep working: all these versions accept each other's blocks and
+transactions.
 
 ## Network
 
