@@ -805,8 +805,11 @@ namespace cryptonote
      *
      * @param points the checkpoints to check against
      * @param enforce whether or not to take action on failure
+     *
+     * @return false if enforce is set and the local chain does not match the
+     * genesis checkpoint (no rollback can repair that), true otherwise
      */
-    void check_against_checkpoints(const checkpoints& points, bool enforce);
+    bool check_against_checkpoints(const checkpoints& points, bool enforce);
 
     /**
      * @brief configure whether or not to enforce DNS-based checkpoints

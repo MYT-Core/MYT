@@ -28,6 +28,7 @@
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/lexical_cast.hpp>
 #include <boost/regex.hpp>
+#include <limits>
 #include "http_protocol_handler.h"
 #include "string_tools.h"
 #include "file_io_utils.h"
@@ -468,8 +469,16 @@ namespace net_utils
 		m_cache.erase(0, pos);
 
 		std::string req_command_str = m_query_info.m_full_request_str;
+		// Only bodies with a Content-Length are supported. A request with Transfer-Encoding
+		// (e.g. chunked) would otherwise be handled as bodyless and its body read as the next request.
+		if(m_query_info.m_header_info.m_transfer_encoding.size())
+		{
+			LOG_ERROR_CC(m_conn_context, "simple_http_connection_handler<t_connection_context>::analize_cached_request_header_and_invoke_state(): Transfer-Encoding is not supported");
+			m_state = http_state_error;
+			return false;
+		}
     //if we have POST or PUT command, it is very possible tha we will get body
-    //but now, we suppose than we have body only in case of we have "ContentLength" 
+    //but now, we suppose than we have body only in case of we have "ContentLength"
 		if(m_query_info.m_header_info.m_content_length.size())
 		{
 			m_state = http_state_retriving_body;
@@ -477,6 +486,15 @@ namespace net_utils
 			if(!get_len_from_content_lenght(m_query_info.m_header_info.m_content_length, m_len_summary))
 			{
 				LOG_ERROR_CC(m_conn_context, "simple_http_connection_handler<t_connection_context>::analize_cached_request_header_and_invoke_state(): Failed to get_len_from_content_lenght() (" << m_query_info.m_header_info.m_content_length.size() << " bytes)");
+				m_state = http_state_error;
+				return false;
+			}
+			// refuse an oversized body before reading the rest of it: everything read so far
+			// (request line, header, start of the body) plus the outstanding body must fit
+			const size_t body_outstanding = m_len_summary > m_cache.size() ? m_len_summary - m_cache.size() : 0;
+			if(m_bytes_read > m_config.m_max_content_length || body_outstanding > m_config.m_max_content_length - m_bytes_read)
+			{
+				LOG_ERROR_CC(m_conn_context, "simple_http_connection_handler<t_connection_context>::analize_cached_request_header_and_invoke_state(): Content-Length " << m_len_summary << " exceeds the limit of " << m_config.m_max_content_length << " bytes");
 				m_state = http_state_error;
 				return false;
 			}
@@ -551,6 +569,8 @@ namespace net_utils
 			return false;
 
 		size_t cur = 0;
+		bool have_content_length = false;
+		bool have_transfer_encoding = false;
 
 		while(cur < pos)
 		{
@@ -575,11 +595,23 @@ namespace net_utils
 			else if(boost::iequals(name, "Referer"))
 				body_info.m_referer = std::string(value.data(), value.size());
 			else if(boost::iequals(name, "Content-Length"))
+			{
+				// a repeated or empty length makes the body boundary ambiguous
+				if(have_content_length || value.empty())
+					return false;
+				have_content_length = true;
 				body_info.m_content_length = std::string(value.data(), value.size());
+			}
 			else if(boost::iequals(name, "Content-Type"))
 				body_info.m_content_type = std::string(value.data(), value.size());
 			else if(boost::iequals(name, "Transfer-Encoding"))
-				body_info.m_transfer_encoding = std::string(value.data(), value.size());
+			{
+				// kept non-empty so the caller rejects the request (no Transfer-Encoding is supported)
+				if(have_transfer_encoding)
+					return false;
+				have_transfer_encoding = true;
+				body_info.m_transfer_encoding = value.empty() ? std::string("(empty)") : std::string(value.data(), value.size());
+			}
 			else if(boost::iequals(name, "Content-Encoding"))
 				body_info.m_content_encoding = std::string(value.data(), value.size());
 			else if(boost::iequals(name, "Host"))
@@ -599,14 +631,21 @@ namespace net_utils
   template<class t_connection_context>
 	bool simple_http_connection_handler<t_connection_context>::get_len_from_content_lenght(const std::string& str, size_t& OUT len)
 	{
-		static const boost::regex rexp_mach_field("\\d+", boost::regex::normal);
-		std::string res;
-		boost::smatch result;
-		if(!(boost::regex_search( str, result, rexp_mach_field, boost::match_default) && result[0].matched))
+		// Strict: the value must be decimal digits only (the header parser already trimmed
+		// surrounding blanks). Anything else, e.g. "12, 34" or "-1", is rejected.
+		if(str.empty())
 			return false;
-
-		try { len = boost::lexical_cast<size_t>(result[0]); }
-		catch(...) { return false; }
+		size_t value = 0;
+		for(const char c : str)
+		{
+			if(c < '0' || c > '9')
+				return false;
+			const size_t digit = static_cast<size_t>(c - '0');
+			if(value > (std::numeric_limits<size_t>::max() - digit) / 10)
+				return false;
+			value = value * 10 + digit;
+		}
+		len = value;
 		return true;
 	}
 	//-----------------------------------------------------------------------------------

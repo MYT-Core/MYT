@@ -4630,10 +4630,11 @@ bool Blockchain::add_new_block(const block& bl, block_verification_context& bvc,
 //------------------------------------------------------------------
 //TODO: Refactor, consider returning a failure height and letting
 //      caller decide course of action.
-void Blockchain::check_against_checkpoints(const checkpoints& points, bool enforce)
+bool Blockchain::check_against_checkpoints(const checkpoints& points, bool enforce)
 {
   const auto& pts = points.get_points();
   bool stop_batch;
+  bool ok = true;
 
   CRITICAL_REGION_LOCAL(m_tx_pool);
   CRITICAL_REGION_LOCAL1(m_blockchain_lock);
@@ -4654,7 +4655,9 @@ void Blockchain::check_against_checkpoints(const checkpoints& points, bool enfor
       {
         if (pt.first < 2)
         {
+          // nothing to roll back to: the database belongs to a different chain
           LOG_ERROR("Local blockchain does not match the genesis checkpoint. Delete the blockchain database and sync from scratch.");
+          ok = false;
           break;
         }
         LOG_ERROR("Local blockchain failed to pass the checkpoint at height " << pt.first << ", rolling back!");
@@ -4671,6 +4674,7 @@ void Blockchain::check_against_checkpoints(const checkpoints& points, bool enfor
   }
   if (stop_batch)
     m_db->batch_stop();
+  return ok;
 }
 //------------------------------------------------------------------
 // returns false if any of the checkpoints loading returns false.
@@ -4706,7 +4710,10 @@ bool Blockchain::update_checkpoints(const std::string& file_path, bool check_dns
     }
   }
 
-  check_against_checkpoints(m_checkpoints, true);
+  // a local chain that conflicts with the genesis checkpoint cannot be repaired by a
+  // rollback; report it so the daemon stops instead of running on a foreign chain
+  if (!check_against_checkpoints(m_checkpoints, true))
+    return false;
 
   return true;
 }

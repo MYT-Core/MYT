@@ -6,7 +6,8 @@ Usage:  python3 regtest_smoke.py <bin-dir> [<previous-release-bin-dir>]
 node (ports 48080-48082) and wallet RPC servers (48083-48085) in a temporary directory and
 stops them at the end. Checks: mining to a wallet, a transfer, reserve/spend/tx proofs
 (including tampered and wrong-message proofs), sweep_all, and a wallet whose start height
-lies above the chain (as created offline by MYT Core 1.0.3) still finds its funds.
+lies above the chain (as created offline by MYT Core 1.0.3) still finds its funds and keeps
+the repaired start height when it is opened again (with and without funds).
 
 With <previous-release-bin-dir> (a myt-wallet-rpc of an earlier release) the script also
 checks the upgrade path: the earlier release opens such a wallet first and skips every block,
@@ -60,6 +61,41 @@ def start_wallet(bin_dir, port):
 def restore(port, name, seed, height):
     rpc(port, "restore_deterministic_wallet", {"filename": name, "seed": seed, "password": "",
                                                "restore_height": height, "language": "English"})
+
+
+REPAIR_ATTR = "myt.refresh_height_repaired"
+REPAIR_WARNING = "is above the daemon height"
+
+
+def repair_warnings(port):
+    """How often the wallet RPC on <port> has lowered a start height above the chain so far."""
+    with open(os.path.join(WORK, f"wallet-{port}.log"), errors="replace") as f:
+        return f.read().count(REPAIR_WARNING)
+
+
+def attribute(port, key):
+    try:
+        return rpc(port, "get_attribute", {"key": key})["value"]
+    except RuntimeError:
+        return None
+
+
+def check_repair_persisted(name, balance):
+    """Wallet <name> (start height above the chain) is open on B and was refreshed once by this
+    build. Its repaired start height must reach the keys file: reopening it must not lower the
+    start height again (an empty wallet would otherwise be rescanned from 0 on every open)."""
+    assert attribute(B, REPAIR_ATTR) == "1", f"{name}: repair not recorded in the wallet cache"
+    rpc(B, "close_wallet")
+    before = repair_warnings(B)
+    for i in (1, 2):
+        rpc(B, "open_wallet", {"filename": name, "password": ""})
+        assert attribute(B, REPAIR_ATTR) is None, f"{name}: repair flag still set after reopening"
+        rpc(B, "refresh")
+        got = rpc(B, "get_balance")["balance"]
+        assert got == balance, f"{name}: balance {got} after reopening, expected {balance}"
+        assert repair_warnings(B) == before, f"{name}: start height lowered again after reopening ({i})"
+        rpc(B, "close_wallet")
+    print(f"{name}: repaired start height kept in the keys file, reopened twice without a rescan")
 
 
 def main():
@@ -118,7 +154,16 @@ def main():
     height = rpc(B, "get_height")["height"]
     print("wallet restored with start height", FAR_ABOVE_CHAIN, "balance", cb / 1e9, "wallet height", height)
     assert cb == 12_345_000_000, "wallet with a start height above the chain missed its funds"
+    check_repair_persisted("carol", 12_345_000_000)
+
+    # The same for a wallet without funds: before 1.1.2 it was rescanned from 0 on every open.
+    rpc(B, "create_wallet", {"filename": "empty-src", "language": "English"})
+    empty_seed = rpc(B, "query_key", {"key_type": "mnemonic"})["key"]
     rpc(B, "close_wallet")
+    restore(B, "erin", empty_seed, FAR_ABOVE_CHAIN)
+    rpc(B, "refresh")
+    assert rpc(B, "get_balance")["balance"] == 0
+    check_repair_persisted("erin", 0)
 
     if PREV_BIN:
         start_wallet(PREV_BIN, P)
@@ -134,7 +179,16 @@ def main():
         db = rpc(B, "get_balance")["balance"]
         print("same wallet file opened by this build, balance", db / 1e9)
         assert db == 12_345_000_000, "upgraded wallet did not find its funds"
-        rpc(B, "close_wallet")
+        check_repair_persisted("dave", 12_345_000_000)
+
+        # an empty wallet created by the previous release, then opened by this build
+        restore(P, "frank", empty_seed, FAR_ABOVE_CHAIN)
+        rpc(P, "refresh")
+        rpc(P, "close_wallet")
+        rpc(B, "open_wallet", {"filename": "frank", "password": ""})
+        rpc(B, "refresh")
+        assert rpc(B, "get_balance")["balance"] == 0
+        check_repair_persisted("frank", 0)
 
     rpc(B, "open_wallet", {"filename": "bob", "password": ""})
     sweep = rpc(B, "sweep_all", {"address": addr_a})

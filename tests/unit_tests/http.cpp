@@ -192,13 +192,14 @@ struct http_request_capture
   std::string sent;
 };
 
-http_request_capture feed_http_request(const std::vector<std::string>& chunks)
+http_request_capture feed_http_request(const std::vector<std::string>& chunks, size_t max_content_length = std::numeric_limits<size_t>::max())
 {
   capturing_http_handler handler;
   test_http_endpoint endpoint;
   epee::net_utils::connection_context_base context;
   http::custum_handler_config<epee::net_utils::connection_context_base> config;
   config.m_phandler = &handler;
+  config.m_max_content_length = max_content_length;
 
   http::http_custom_handler<epee::net_utils::connection_context_base> connection(&endpoint, config, context);
   std::vector<bool> results;
@@ -208,9 +209,9 @@ http_request_capture feed_http_request(const std::vector<std::string>& chunks)
   return {results, handler.requests, endpoint.sent};
 }
 
-http_request_capture feed_http_request(const std::string& request)
+http_request_capture feed_http_request(const std::string& request, size_t max_content_length = std::numeric_limits<size_t>::max())
 {
-  return feed_http_request(std::vector<std::string>{request});
+  return feed_http_request(std::vector<std::string>{request}, max_content_length);
 }
 
 void rng(size_t len, uint8_t *ptr)
@@ -1032,6 +1033,140 @@ TEST(HTTP, Server_Keeps_Unknown_First_Header)
   ASSERT_EQ(1u, capture.requests.front().m_header_info.m_etc_fields.size());
   EXPECT_STREQ("X-Test", capture.requests.front().m_header_info.m_etc_fields.front().first.c_str());
   EXPECT_STREQ("abc", capture.requests.front().m_header_info.m_etc_fields.front().second.c_str());
+}
+
+TEST(HTTP, Server_Accepts_Request_Within_Size_Limit)
+{
+  const std::string head =
+    "POST /json_rpc HTTP/1.1\r\n"
+    "Content-Length: 10\r\n"
+    "\r\n";
+  const auto capture = feed_http_request(head + "0123456789", head.size() + 10);
+
+  ASSERT_EQ(1u, capture.results.size());
+  EXPECT_TRUE(capture.results.front());
+  ASSERT_EQ(1u, capture.requests.size());
+  EXPECT_EQ("0123456789", capture.requests.front().m_body);
+}
+
+TEST(HTTP, Server_Rejects_Declared_Oversized_Body_Before_Reading_It)
+{
+  // only the header is sent: the request must be refused on the declared length alone
+  const auto capture = feed_http_request(
+    "POST /json_rpc HTTP/1.1\r\n"
+    "Content-Length: 1000000000\r\n"
+    "\r\n",
+    1024
+  );
+
+  ASSERT_EQ(1u, capture.results.size());
+  EXPECT_FALSE(capture.results.front());
+  EXPECT_TRUE(capture.requests.empty());
+}
+
+TEST(HTTP, Server_Rejects_Header_Plus_Body_Over_Size_Limit)
+{
+  const std::string head =
+    "POST /json_rpc HTTP/1.1\r\n"
+    "Content-Length: 10\r\n"
+    "\r\n";
+  const auto capture = feed_http_request({head}, head.size() + 9);
+
+  ASSERT_EQ(1u, capture.results.size());
+  EXPECT_FALSE(capture.results.front());
+  EXPECT_TRUE(capture.requests.empty());
+}
+
+TEST(HTTP, Server_Rejects_Streamed_Data_Over_Size_Limit)
+{
+  // no Content-Length: the bytes read so far still count against the limit
+  const auto capture = feed_http_request({
+    "POST /json_rpc HTTP/1.1\r\n",
+    "X-Filler: " + std::string(2000, 'a') + "\r\n"
+  }, 1024);
+
+  ASSERT_EQ(2u, capture.results.size());
+  EXPECT_TRUE(capture.results[0]);
+  EXPECT_FALSE(capture.results[1]);
+  EXPECT_TRUE(capture.requests.empty());
+}
+
+TEST(HTTP, Server_Rejects_Duplicate_Content_Length)
+{
+  for (const char* second : {"10", "5"})
+  {
+    const auto capture = feed_http_request(
+      std::string("POST /json_rpc HTTP/1.1\r\n"
+      "Content-Length: 10\r\n"
+      "Content-Length: ") + second + "\r\n"
+      "\r\n"
+      "0123456789"
+    );
+
+    ASSERT_EQ(1u, capture.results.size());
+    EXPECT_FALSE(capture.results.front()) << second;
+    EXPECT_TRUE(capture.requests.empty()) << second;
+  }
+}
+
+TEST(HTTP, Server_Rejects_Transfer_Encoding)
+{
+  for (const char* te : {"chunked", "identity", "gzip, chunked", ""})
+  {
+    const auto capture = feed_http_request(
+      std::string("POST /json_rpc HTTP/1.1\r\n"
+      "Transfer-Encoding: ") + te + "\r\n"
+      "\r\n"
+      "a\r\n0123456789\r\n0\r\n\r\n"
+    );
+
+    ASSERT_EQ(1u, capture.results.size());
+    EXPECT_FALSE(capture.results.front()) << te;
+    EXPECT_TRUE(capture.requests.empty()) << te;
+  }
+
+  const auto both = feed_http_request(
+    "POST /json_rpc HTTP/1.1\r\n"
+    "Content-Length: 10\r\n"
+    "Transfer-Encoding: chunked\r\n"
+    "\r\n"
+    "0123456789"
+  );
+  ASSERT_EQ(1u, both.results.size());
+  EXPECT_FALSE(both.results.front());
+  EXPECT_TRUE(both.requests.empty());
+}
+
+TEST(HTTP, Server_Rejects_Malformed_Content_Length)
+{
+  for (const char* len : {"", "10abc", "abc10", "+10", "-1", "1 0", "10, 10", "0x10", "99999999999999999999999999"})
+  {
+    const auto capture = feed_http_request(
+      std::string("POST /json_rpc HTTP/1.1\r\n"
+      "Content-Length: ") + len + "\r\n"
+      "\r\n"
+      "0123456789"
+    );
+
+    ASSERT_EQ(1u, capture.results.size());
+    EXPECT_FALSE(capture.results.front()) << len;
+    EXPECT_TRUE(capture.requests.empty()) << len;
+  }
+}
+
+TEST(HTTP, Server_Accepts_Content_Length_With_Blanks_And_Zeros)
+{
+  const auto capture = feed_http_request(
+    "POST /json_rpc HTTP/1.1\r\n"
+    "Content-Length: \t 0010 \t\r\n"
+    "\r\n"
+    "0123456789"
+  );
+
+  ASSERT_EQ(1u, capture.results.size());
+  EXPECT_TRUE(capture.results.front());
+  ASSERT_EQ(1u, capture.requests.size());
+  EXPECT_EQ("0123456789", capture.requests.front().m_body);
 }
 
 TEST(HTTP, Client_Keeps_Unknown_Header)

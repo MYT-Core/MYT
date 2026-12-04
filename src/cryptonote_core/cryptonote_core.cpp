@@ -710,7 +710,7 @@ namespace cryptonote
     // load json & DNS checkpoints, and verify them
     // with respect to what blocks we already have
     const bool skip_dns_checkpoints = !command_line::get_arg(vm, arg_dns_checkpoints);
-    CHECK_AND_ASSERT_MES(update_checkpoints(skip_dns_checkpoints), false, "One or more checkpoints loaded from json or dns conflicted with existing checkpoints.");
+    CHECK_AND_ASSERT_MES(update_checkpoints(skip_dns_checkpoints), false, "Checkpoint check failed: checkpoints loaded from json or dns conflicted with existing checkpoints, or the local blockchain does not match the genesis checkpoint (see the error above).");
 
    // DNS versions checking
     if (check_updates_string == "disabled" || not allow_dns)
