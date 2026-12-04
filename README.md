@@ -20,6 +20,10 @@ checkpoints every 10,000 blocks checked at every start) and adds:
   `--rpc-max-request-size`, default 32 MiB); node and wallet RPC refuse
   requests with an ambiguous length (repeated or malformed `Content-Length`,
   any `Transfer-Encoding`)
+- node and wallet RPC refuse requests from web pages (browser `Origin` /
+  `Sec-Fetch-*` headers) unless the origin is allowed with
+  `--rpc-access-control-origins`, so a website can no longer stop a local
+  node, redirect its mining or use an unprotected wallet RPC
 - a node whose database does not match the genesis checkpoint stops at start
   instead of running on a foreign chain
 - the repaired start height of old offline-created wallets is saved, so they
