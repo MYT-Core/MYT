@@ -30,8 +30,11 @@
 #ifndef _HTTP_SERVER_H_
 #define _HTTP_SERVER_H_
 
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/optional/optional.hpp>
+#include <algorithm>
 #include <string>
+#include <vector>
 #include <unordered_map>
 #include "net_utils_base.h"
 #include "http_auth.h"
@@ -68,6 +71,40 @@ namespace net_utils
 
 		// RPC limits groupable IPv6 clients by /64 to avoid per-address limit bypasses.
 		std::string get_rpc_connection_limit_key(const net_utils::network_address& address);
+
+		namespace detail
+		{
+			// A web page must not be able to drive the RPC of a node or wallet on the user's machine.
+			// Browsers send "simple" requests (a form POST, an <img> GET) to localhost without asking the
+			// server first, and a DNS-rebinding page even looks same-origin. They mark every such request
+			// with Origin and/or Sec-Fetch-* headers, which RPC clients (curl, wallets, miners, the
+			// explorer) do not send. A request from a browser is only served if its Origin is allowed with
+			// --rpc-access-control-origins, or if the user opened the URL directly (Sec-Fetch-Site: none).
+			// sorted_allowed_origins must be sorted (http_server_impl_base::init sorts it).
+			inline bool is_allowed_browser_request(const http_request_info& query_info, const std::vector<std::string>& sorted_allowed_origins)
+			{
+				const std::string& origin = query_info.m_header_info.m_origin;
+				bool fetch_metadata = false;
+				std::string fetch_site;
+				for (const auto& field : query_info.m_header_info.m_etc_fields)
+				{
+					if (boost::iequals(field.first, "Sec-Fetch-Site"))
+					{
+						fetch_metadata = true;
+						fetch_site = field.second;
+					}
+					else if (boost::iequals(field.first, "Sec-Fetch-Mode") || boost::iequals(field.first, "Sec-Fetch-Dest") || boost::iequals(field.first, "Sec-Fetch-User"))
+						fetch_metadata = true;
+				}
+				if (origin.empty() && !fetch_metadata)
+					return true; // not a browser
+				if (!origin.empty())
+					return std::binary_search(sorted_allowed_origins.begin(), sorted_allowed_origins.end(), "*") ||
+						std::binary_search(sorted_allowed_origins.begin(), sorted_allowed_origins.end(), origin);
+				// no Origin: a navigation or a subresource; only a URL the user opened directly is served
+				return boost::iequals(fetch_site, "none");
+			}
+		}
 
 		/************************************************************************/
 		/*                                                                      */
@@ -192,6 +229,18 @@ namespace net_utils
 			inline bool handle_request(const http_request_info& query_info, http_response_info& response)
 			{
 				CHECK_AND_ASSERT_MES(m_config.m_phandler, false, "m_config.m_phandler is NULL!!!!");
+
+				if (!detail::is_allowed_browser_request(query_info, m_config.m_access_control_origins))
+				{
+					// info level only: a web page could otherwise fill the log at the default level
+					MINFO("Refused an RPC request from a web page (Origin: \""<< query_info.m_header_info.m_origin
+						<< "\"); allow trusted origins with --rpc-access-control-origins");
+					response.m_response_code = 403;
+					response.m_response_comment = "Forbidden";
+					response.m_mime_tipe = "text/plain";
+					response.m_body = "Requests from web pages are refused unless their origin is allowed with --rpc-access-control-origins\n";
+					return true;
+				}
 
 				const auto auth_response = m_auth.get_response(query_info);
 				if (auth_response)
