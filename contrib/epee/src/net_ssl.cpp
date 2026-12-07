@@ -528,13 +528,19 @@ void ssl_options_t::configure(
   {
     socket.set_verify_mode(boost::asio::ssl::verify_peer | boost::asio::ssl::verify_fail_if_no_peer_cert);
 
-    
-    socket.set_verify_callback([&](const bool preverified, boost::asio::ssl::verify_context &ctx)
+    /* A CA (system or user supplied with "allow chained") can issue certificates for any host, so a
+       server certificate from it must also name the host we connect to. Pinned certificates
+       (user_certificates, fingerprints) identify the server themselves. The decision and the host
+       are captured by value: the callback runs after this function returns, and `host` may refer
+       to a temporary (the server side passes none). */
+    const bool verify_host = type == boost::asio::ssl::stream_base::client && !host.empty() &&
+      (verification == ssl_verification_t::system_ca || verification == ssl_verification_t::user_ca);
+    socket.set_verify_callback([this, verify_host, expected_host = verify_host ? host : std::string{}](const bool preverified, boost::asio::ssl::verify_context &ctx)
     {
       // preverified means it passed system or user CA check. System CA is never loaded
       // when fingerprints are whitelisted.
       const bool verified = preverified &&
-        (verification != ssl_verification_t::system_ca || host.empty() || MONERO_HOSTNAME_VERIFY(host)(preverified, ctx));
+        (!verify_host || MONERO_HOSTNAME_VERIFY(expected_host)(preverified, ctx));
 
       if (!verified && !has_fingerprint(ctx))
       {
