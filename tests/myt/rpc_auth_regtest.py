@@ -261,9 +261,16 @@ def make_pki():
             "-extfile", "ext.cnf", "-out", "node.pem")
 
 
+def tls_diagnostics():
+    """Shown when a TLS check fails: certificate validity against the current clock (a stepping VM clock can
+    make a certificate that is seconds old look 'not yet valid')."""
+    for cert in ("ca.pem", "node.pem"):
+        out = subprocess.run(["openssl", "x509", "-in", cert, "-noout", "-startdate"], capture_output=True, text=True, cwd=WORK)
+        print(f"      {cert}: {out.stdout.strip()}, now {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())} UTC", flush=True)
+
+
 def test_tls_user_ca(port):
     print("== 4 TLS with a user CA (certificate names only 'localhost')")
-    make_pki()
     node = start_node(BIN, port, "node-tls", ["--rpc-ssl", "enabled", "--rpc-ssl-private-key", os.path.join(WORK, "node.key"),
                                               "--rpc-ssl-certificate", os.path.join(WORK, "node.pem")])
     tls = ["--daemon-ssl", "enabled", "--daemon-ssl-ca-certificates", os.path.join(WORK, "ca.pem"), "--daemon-ssl-allow-chained"]
@@ -274,12 +281,17 @@ def test_tls_user_ca(port):
             stop(w)
             if b == BIN:
                 check(ok == expect, f"this build, daemon address {host}: {'connects' if ok else 'refused'} (expected {'connects' if expect else 'refused'})")
+                if ok != expect:
+                    tls_diagnostics()
             else:
                 print(f"      {label(b)}, daemon address {host}: {'connects' if ok else 'refused'} (previous behaviour)", flush=True)
     stop(node)
 
 
 def main():
+    # certificates first: by the TLS checks they are minutes old, so a VM clock that steps back
+    # by some seconds cannot make them "not yet valid"
+    make_pki()
     try:
         test_node_login(48180)
         test_body_memory(48183)
