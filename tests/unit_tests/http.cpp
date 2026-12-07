@@ -192,7 +192,7 @@ struct http_request_capture
   std::string sent;
 };
 
-http_request_capture feed_http_request(const std::vector<std::string>& chunks, size_t max_content_length = std::numeric_limits<size_t>::max())
+http_request_capture feed_http_request(const std::vector<std::string>& chunks, size_t max_content_length = std::numeric_limits<size_t>::max(), std::vector<std::string> access_control_origins = {})
 {
   capturing_http_handler handler;
   test_http_endpoint endpoint;
@@ -200,6 +200,8 @@ http_request_capture feed_http_request(const std::vector<std::string>& chunks, s
   http::custum_handler_config<epee::net_utils::connection_context_base> config;
   config.m_phandler = &handler;
   config.m_max_content_length = max_content_length;
+  std::sort(access_control_origins.begin(), access_control_origins.end());
+  config.m_access_control_origins = std::move(access_control_origins);
 
   http::http_custom_handler<epee::net_utils::connection_context_base> connection(&endpoint, config, context);
   std::vector<bool> results;
@@ -1167,6 +1169,78 @@ TEST(HTTP, Server_Accepts_Content_Length_With_Blanks_And_Zeros)
   EXPECT_TRUE(capture.results.front());
   ASSERT_EQ(1u, capture.requests.size());
   EXPECT_EQ("0123456789", capture.requests.front().m_body);
+}
+
+namespace
+{
+  http_request_capture feed_browser_request(const std::string& headers, std::vector<std::string> origins = {})
+  {
+    return feed_http_request({
+      "POST /json_rpc HTTP/1.1\r\n"
+      "Host: 127.0.0.1:39081\r\n" + headers +
+      "Content-Length: 2\r\n"
+      "\r\n"
+      "{}"
+    }, std::numeric_limits<size_t>::max(), std::move(origins));
+  }
+
+  bool refused(const http_request_capture& capture)
+  {
+    return capture.requests.empty() && capture.sent.rfind("HTTP/1.1 403 Forbidden\r\n", 0) == 0;
+  }
+}
+
+TEST(HTTP, Server_Serves_Clients_Without_Browser_Headers)
+{
+  const auto capture = feed_browser_request("User-Agent: curl/8.5.0\r\n");
+  ASSERT_EQ(1u, capture.requests.size());
+  EXPECT_EQ(0u, capture.sent.rfind("HTTP/1.1 200 OK\r\n", 0));
+}
+
+TEST(HTTP, Server_Refuses_Web_Page_With_Foreign_Origin)
+{
+  // a form POST or fetch() from a web page to a node or wallet on localhost
+  EXPECT_TRUE(refused(feed_browser_request("Origin: https://evil.example\r\nContent-Type: text/plain\r\n")));
+  EXPECT_TRUE(refused(feed_browser_request("Origin: null\r\n")));
+  EXPECT_TRUE(refused(feed_browser_request("Origin: https://evil.example\r\n", {"https://wallet.example"})));
+}
+
+TEST(HTTP, Server_Refuses_Browser_Request_Without_Origin)
+{
+  // an <img src="http://127.0.0.1:39081/stop_daemon"> sends no Origin, but fetch metadata
+  const auto img = feed_http_request(
+    "GET /stop_daemon HTTP/1.1\r\n"
+    "Host: 127.0.0.1:39081\r\n"
+    "sec-fetch-site: cross-site\r\n"
+    "sec-fetch-mode: no-cors\r\n"
+    "sec-fetch-dest: image\r\n"
+    "\r\n"
+  );
+  EXPECT_TRUE(refused(img));
+  // a DNS-rebinding page looks same-origin to the browser
+  EXPECT_TRUE(refused(feed_browser_request("Sec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: cors\r\n")));
+  EXPECT_TRUE(refused(feed_browser_request("Sec-Fetch-Dest: empty\r\n")));
+}
+
+TEST(HTTP, Server_Serves_Allowed_Origin_And_Direct_Navigation)
+{
+  const auto allowed = feed_browser_request("Origin: https://wallet.example\r\nSec-Fetch-Site: cross-site\r\n", {"https://wallet.example"});
+  ASSERT_EQ(1u, allowed.requests.size());
+  EXPECT_NE(std::string::npos, allowed.sent.find("Access-Control-Allow-Origin: https://wallet.example\r\n"));
+
+  EXPECT_EQ(1u, feed_browser_request("Origin: https://any.example\r\n", {"*"}).requests.size());
+
+  // the user typed the URL into the address bar or opened a bookmark
+  const auto typed = feed_http_request(
+    "GET /get_info HTTP/1.1\r\n"
+    "Host: 127.0.0.1:39081\r\n"
+    "Sec-Fetch-Site: none\r\n"
+    "Sec-Fetch-Mode: navigate\r\n"
+    "Sec-Fetch-User: ?1\r\n"
+    "Sec-Fetch-Dest: document\r\n"
+    "\r\n"
+  );
+  EXPECT_EQ(1u, typed.requests.size());
 }
 
 TEST(HTTP, Client_Keeps_Unknown_Header)
