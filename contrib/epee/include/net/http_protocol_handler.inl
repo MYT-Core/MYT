@@ -208,6 +208,8 @@ namespace net_utils
 		m_want_close(false),
 		m_newlines(0),
 		m_bytes_read(0),
+		m_discard_body(false),
+		m_refused_response(),
 		m_psnd_hndlr(psnd_hndlr),
 		m_conn_context(conn_context),
 		m_initialized(false)
@@ -259,6 +261,8 @@ namespace net_utils
 		m_len_summary = 0;
 		m_newlines = 0;
 		m_bytes_read = 0;
+		m_discard_body = false;
+		m_refused_response = http_response_info{};
 		return true;
 	}
 	//--------------------------------------------------------------------------------------------
@@ -505,6 +509,13 @@ namespace net_utils
 				else
 					m_state = http_state_error;
 			}
+			else if(m_query_info.m_http_method != http::http_method_options && !handle_request_head(m_query_info, m_refused_response))
+			{
+				// refused (web page or failed authentication) before the body is stored: skip the body
+				// instead of buffering it, then answer with the refusal
+				LOG_PRINT_L3("HTTP request refused at its header (" << m_refused_response.m_response_code << "), skipping " << m_len_summary << " body bytes");
+				m_discard_body = true;
+			}
 			m_len_remain = m_len_summary;
 		}else
 		{//current query finished, next will be next query
@@ -542,18 +553,25 @@ namespace net_utils
 		if(m_len_remain >= m_cache.size())
 		{
 			m_len_remain -= m_cache.size();
-			m_query_info.m_body += m_cache;
+			if(!m_discard_body)
+				m_query_info.m_body += m_cache;
 			m_cache.clear();
 		}else
 		{
-			m_query_info.m_body.append(m_cache.begin(), m_cache.begin() + m_len_remain);
+			if(!m_discard_body)
+				m_query_info.m_body.append(m_cache.begin(), m_cache.begin() + m_len_remain);
 			m_cache.erase(0, m_len_remain);
 			m_len_remain = 0;
 		}
 
 		if(!m_len_remain)
 		{
-			if(handle_request_and_send_response(m_query_info))
+			if(m_discard_body)
+			{
+				send_response(m_query_info, m_refused_response);
+				set_ready_state();
+			}
+			else if(handle_request_and_send_response(m_query_info))
 				set_ready_state();
 			else
 				m_state = http_state_error;
@@ -670,6 +688,13 @@ namespace net_utils
 			response.m_response_comment = "OK";
 		}
 
+		send_response(query_info, response);
+		return res;
+	}
+	//-----------------------------------------------------------------------------------
+  template<class t_connection_context>
+	void simple_http_connection_handler<t_connection_context>::send_response(const http::http_request_info& query_info, const http_response_info& response)
+	{
 		std::string response_data = get_response_header(response);
 		//LOG_PRINT_L0("HTTP_SEND: << \r\n" << response_data + response.m_body);
 
@@ -680,7 +705,6 @@ namespace net_utils
 
 		m_psnd_hndlr->do_send(byte_slice{std::move(response_data)});
 		m_psnd_hndlr->send_done();
-		return res;
 	}
 	//-----------------------------------------------------------------------------------
   template<class t_connection_context>

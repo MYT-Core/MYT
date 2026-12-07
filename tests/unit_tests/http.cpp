@@ -62,12 +62,14 @@
 // STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF
 // THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+#include <functional>
 #include "gtest/gtest.h"
 #include "net/http_auth.h"
 #include "net/http_client.h"
 #include "syncobj.h"
 #include "net/http_protocol_handler.h"
 
+#include <boost/algorithm/string/case_conv.hpp>
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/algorithm/string/join.hpp>
 #include <boost/fusion/adapted/std_pair.hpp>
@@ -244,13 +246,14 @@ std::string write_fields(const fields& args)
   return out;
 }
 
-http::http_request_info make_request(const fields& args)
+http::http_request_info make_request(const fields& args, const std::string& uri = {})
 {
   std::string out{"   DIGEST   "};
   write_fields(out, args);
 
   http::http_request_info request{};
   request.m_http_method_str = "NOP";
+  request.m_URI = uri;
   request.m_header_info.m_etc_fields.push_back(
     std::make_pair(u8"authorization", std::move(out))
   );
@@ -537,7 +540,7 @@ TEST(HTTP_Server_Auth, MD5)
     {u8"response", quoted(auth_code)},
     {u8"uri", quoted(uri)},
     {u8"username", quoted(user.username)}
-  });
+  }, uri);
 
   EXPECT_FALSE(bool(auth.get_response(request)));
 
@@ -588,7 +591,7 @@ TEST(HTTP_Server_Auth, MD5_sess)
     {u8"response", quoted(auth_code)},
     {u8"uri", quoted(uri)},
     {u8"username", quoted(user.username)}
-  });
+  }, uri);
 
   EXPECT_FALSE(bool(auth.get_response(request)));
 
@@ -649,7 +652,7 @@ TEST(HTTP_Server_Auth, MD5_auth)
     {u8"username", quoted(user.username)}
   };
 
-  const auto request = make_request(args);
+  const auto request = make_request(args, uri);
   EXPECT_FALSE(bool(auth.get_response(request)));
 
   for (unsigned i = 2; i < 20; ++i)
@@ -657,7 +660,7 @@ TEST(HTTP_Server_Auth, MD5_auth)
     nc = get_nc(i);
     args.at(u8"nc") = nc;
     args.at(u8"response") = quoted(generate_auth());
-    EXPECT_FALSE(auth.get_response(make_request(args)));
+    EXPECT_FALSE(auth.get_response(make_request(args, uri)));
   }
 
   const auto replay = auth.get_response(request);
@@ -717,7 +720,7 @@ TEST(HTTP_Server_Auth, MD5_sess_auth)
     {u8"username", quoted(user.username)}
   };
 
-  const auto request = make_request(args);
+  const auto request = make_request(args, uri);
   EXPECT_FALSE(bool(auth.get_response(request)));
 
   for (unsigned i = 2; i < 20; ++i)
@@ -725,7 +728,7 @@ TEST(HTTP_Server_Auth, MD5_sess_auth)
     nc = get_nc(i);
     args.at(u8"nc") = nc;
     args.at(u8"response") = quoted(generate_auth());
-    EXPECT_FALSE(auth.get_response(make_request(args)));
+    EXPECT_FALSE(auth.get_response(make_request(args, uri)));
   }
 
   const auto replay = auth.get_response(request);
@@ -738,6 +741,141 @@ TEST(HTTP_Server_Auth, MD5_sess_auth)
 
   EXPECT_NE(nonce, parsed_replay[0].at(u8"nonce"));
   EXPECT_STREQ(u8"true", parsed_replay[0].at(u8"stale").c_str());
+}
+
+// Regression tests for the post-1.1.2 digest hardening (URI binding, exact algorithm names,
+// fixed-length response comparison). Each case asks for a fresh challenge first, because every
+// rejected attempt rotates the server nonce.
+namespace
+{
+auth_responses get_challenge(http::http_server_auth& auth)
+{
+  const auto response = auth.get_response(make_request(fields{}));
+  EXPECT_TRUE(bool(response));
+  if (!response)
+    return {};
+  EXPECT_TRUE(is_unauthorized(*response));
+  return parse_response(*response);
+}
+
+fields make_md5_fields(const http::login& user, const auth_responses& challenge, const std::string& uri)
+{
+  const std::string& nonce = challenge.at(0).at(u8"nonce");
+  const std::string auth_code = md5_hex(
+    boost::join(std::vector<std::string>{md5_hex(get_a1(user, challenge)), nonce, md5_hex(get_a2(uri))}, u8":")
+  );
+  return {
+    {u8"nonce", quoted(nonce)},
+    {u8"realm", quoted(challenge.at(0).at(u8"realm"))},
+    {u8"response", quoted(auth_code)},
+    {u8"uri", quoted(uri)},
+    {u8"username", quoted(user.username)}
+  };
+}
+
+//! \return The 401 challenge, or none if the server accepted the request
+boost::optional<auth_responses> attempt(http::http_server_auth& auth, const fields& args, const std::string& target)
+{
+  const auto response = auth.get_response(make_request(args, target));
+  if (!response)
+    return boost::none;
+  EXPECT_TRUE(is_unauthorized(*response));
+  return parse_response(*response);
+}
+} // anonymous namespace
+
+TEST(HTTP_Server_Auth, RejectsUriMismatch)
+{
+  const http::login user{"foo", "bar"};
+  http::http_server_auth auth{user, rng};
+  const std::string uri{"/json_rpc"};
+
+  for (const std::string target : {"/stop_daemon", "/json_rpc?x", "/JSON_RPC", "/json_rpc/", ""})
+  {
+    SCOPED_TRACE(target);
+    const auto rejected = attempt(auth, make_md5_fields(user, get_challenge(auth), uri), target);
+    ASSERT_TRUE(bool(rejected));
+    ASSERT_LE(1u, rejected->size());
+    EXPECT_STREQ(u8"false", rejected->at(0).at(u8"stale").c_str());
+  }
+
+  // a digest without a uri field cannot authenticate any request
+  {
+    fields args = make_md5_fields(user, get_challenge(auth), uri);
+    args.erase(u8"uri");
+    EXPECT_TRUE(bool(attempt(auth, args, uri)));
+  }
+
+  // control: the same digest is accepted for the request it was made for
+  EXPECT_FALSE(bool(attempt(auth, make_md5_fields(user, get_challenge(auth), uri), uri)));
+}
+
+TEST(HTTP_Server_Auth, RejectsUnknownAlgorithm)
+{
+  const http::login user{"foo", "bar"};
+  http::http_server_auth auth{user, rng};
+  const std::string uri{"/json_rpc"};
+
+  for (const std::string algorithm : {"MD5X", "MD5-sessX", "MD5-sess-sess", "MD5-", "MD", "SHA-256", "MD5sess"})
+  {
+    SCOPED_TRACE(algorithm);
+    fields args = make_md5_fields(user, get_challenge(auth), uri);
+    args.emplace(u8"algorithm", algorithm);
+    EXPECT_TRUE(bool(attempt(auth, args, uri)));
+  }
+
+  // control: the exact name is accepted, case-insensitively as before
+  for (const std::string algorithm : {"MD5", "md5", "\"MD5\""})
+  {
+    SCOPED_TRACE(algorithm);
+    fields args = make_md5_fields(user, get_challenge(auth), uri);
+    args.emplace(u8"algorithm", algorithm);
+    EXPECT_FALSE(bool(attempt(auth, args, uri)));
+  }
+}
+
+TEST(HTTP_Server_Auth, RejectsMalformedResponse)
+{
+  const http::login user{"foo", "bar"};
+  http::http_server_auth auth{user, rng};
+  const std::string uri{"/json_rpc"};
+
+  const auto with_response = [&] (const std::function<std::string(std::string)>& mutate)
+  {
+    fields args = make_md5_fields(user, get_challenge(auth), uri);
+    std::string& response = args.at(u8"response");
+    response = quoted(mutate(response.substr(1, response.size() - 2)));
+    return attempt(auth, args, uri);
+  };
+
+  EXPECT_TRUE(bool(with_response([] (std::string code) { code.pop_back(); return code; })));
+  EXPECT_TRUE(bool(with_response([] (std::string code) { return code + "0"; })));
+  EXPECT_TRUE(bool(with_response([] (std::string code) { return code + code; })));
+  EXPECT_TRUE(bool(with_response([] (std::string code) { code.back() = (code.back() == '0' ? '1' : '0'); return code; })));
+  EXPECT_TRUE(bool(with_response([] (std::string code) { code.front() = (code.front() == '0' ? '1' : '0'); return code; })));
+  EXPECT_TRUE(bool(with_response([] (std::string code) { return std::string(code.size(), '0'); })));
+  EXPECT_TRUE(bool(with_response([] (std::string) { return std::string{"x"}; })));
+
+  // control: hex case does not matter, as before
+  EXPECT_FALSE(bool(with_response([] (std::string code) { boost::to_upper(code); return code; })));
+}
+
+TEST(HTTP_Server_Auth, RejectsWrongCredentials)
+{
+  const http::login user{"foo", "bar"};
+  http::http_server_auth auth{user, rng};
+  const std::string uri{"/json_rpc"};
+
+  EXPECT_TRUE(bool(attempt(auth, make_md5_fields(http::login{"foo", "baz"}, get_challenge(auth), uri), uri)));
+  EXPECT_TRUE(bool(attempt(auth, make_md5_fields(http::login{"Foo", "bar"}, get_challenge(auth), uri), uri)));
+  EXPECT_TRUE(bool(attempt(auth, make_md5_fields(http::login{"foo", ""}, get_challenge(auth), uri), uri)));
+
+  // a digest computed for an old nonce is stale after any rejected attempt rotated it
+  const fields old = make_md5_fields(user, get_challenge(auth), uri);
+  EXPECT_TRUE(bool(attempt(auth, make_md5_fields(http::login{"foo", "baz"}, get_challenge(auth), uri), uri)));
+  EXPECT_TRUE(bool(attempt(auth, old, uri)));
+
+  EXPECT_FALSE(bool(attempt(auth, make_md5_fields(user, get_challenge(auth), uri), uri)));
 }
 
 
@@ -1241,6 +1379,146 @@ TEST(HTTP, Server_Serves_Allowed_Origin_And_Direct_Navigation)
     "\r\n"
   );
   EXPECT_EQ(1u, typed.requests.size());
+}
+
+// Post-1.1.2 hardening: refused requests (web page, failed digest authentication) are answered without
+// holding their body in memory, and an accepted request is authenticated exactly once.
+namespace
+{
+  using test_connection = http::http_custom_handler<epee::net_utils::connection_context_base>;
+
+  struct fed_connection
+  {
+    explicit fed_connection(boost::optional<http::login> user)
+    {
+      config.m_phandler = &handler;
+      config.m_user = std::move(user);
+      config.rng = rng;
+      connection.reset(new test_connection{&endpoint, config, context});
+    }
+
+    bool feed(const std::string& data) { return connection->handle_recv(data.data(), data.size()); }
+    std::string take_sent() { std::string out; out.swap(endpoint.sent); return out; }
+
+    capturing_http_handler handler;
+    test_http_endpoint endpoint;
+    epee::net_utils::connection_context_base context;
+    http::custum_handler_config<epee::net_utils::connection_context_base> config;
+    std::unique_ptr<test_connection> connection;
+  };
+
+  std::string header_value(const std::string& response, const std::string& name)
+  {
+    const std::string key = name + "=\"";
+    const std::size_t start = response.find(key);
+    if (start == std::string::npos)
+      return {};
+    const std::size_t end = response.find('"', start + key.size());
+    return end == std::string::npos ? std::string{} : response.substr(start + key.size(), end - start - key.size());
+  }
+
+  //! RFC 2069 digest for `method` `uri`, answering the challenge in the raw 401 `response`
+  std::string digest_header(const http::login& user, const std::string& response, const std::string& method, const std::string& uri)
+  {
+    const std::string nonce = header_value(response, "nonce");
+    const std::string realm = header_value(response, "realm");
+    EXPECT_FALSE(nonce.empty());
+    const std::string a1 = user.username + ":" + realm + ":" + std::string(user.password.data(), user.password.size());
+    const std::string code = md5_hex(md5_hex(a1) + ":" + nonce + ":" + md5_hex(method + ":" + uri));
+    return "Authorization: Digest username=\"" + user.username + "\", realm=\"" + realm + "\", nonce=\"" + nonce +
+      "\", uri=\"" + uri + "\", response=\"" + code + "\"\r\n";
+  }
+
+  const std::string json_rpc_head = "POST /json_rpc HTTP/1.1\r\nHost: 127.0.0.1:39082\r\n";
+}
+
+TEST(HTTP, Server_Skips_Body_Of_Unauthenticated_Request)
+{
+  const http::login user{"foo", "bar"};
+  fed_connection c{user};
+
+  // 1 MB body without credentials: refused at the header, the body is read but not stored
+  EXPECT_TRUE(c.feed(json_rpc_head + "Content-Length: 1000000\r\n\r\n"));
+  for (unsigned i = 0; i < 9; ++i)
+  {
+    EXPECT_TRUE(c.feed(std::string(100000, 'x')));
+    EXPECT_EQ(0u, c.connection->get_buffered_body_size());
+  }
+  EXPECT_TRUE(c.endpoint.sent.empty()); // answered once the whole request is read
+  EXPECT_TRUE(c.feed(std::string(100000, 'x')));
+  const std::string challenge = c.take_sent();
+  EXPECT_EQ(0u, challenge.rfind("HTTP/1.1 401 Unauthorized\r\n", 0));
+  EXPECT_NE(std::string::npos, challenge.find("WWW-authenticate: Digest"));
+  EXPECT_TRUE(c.handler.requests.empty());
+
+  // same keep-alive connection: the next request is framed correctly and is authenticated exactly once
+  // (RFC 2069 digests are valid for one attempt only, so a second count would refuse it as stale)
+  EXPECT_TRUE(c.feed(json_rpc_head + digest_header(user, challenge, "POST", "/json_rpc") + "Content-Length: 2\r\n\r\n{"));
+  EXPECT_EQ(1u, c.connection->get_buffered_body_size());
+  EXPECT_TRUE(c.feed("}"));
+  ASSERT_EQ(1u, c.handler.requests.size());
+  EXPECT_EQ("{}", c.handler.requests.front().m_body);
+  EXPECT_EQ(0u, c.take_sent().rfind("HTTP/1.1 200 OK\r\n", 0));
+}
+
+TEST(HTTP, Server_Skips_Body_Of_Request_With_Wrong_Credentials)
+{
+  const http::login user{"foo", "bar"};
+  fed_connection c{user};
+
+  EXPECT_TRUE(c.feed(json_rpc_head + "Content-Length: 0\r\n\r\n"));
+  std::string challenge = c.take_sent();
+  EXPECT_EQ(0u, challenge.rfind("HTTP/1.1 401 Unauthorized\r\n", 0));
+
+  // wrong password, a digest made for another URI, then a digest for another method
+  const std::vector<std::pair<http::login, std::pair<std::string, std::string>>> attempts{
+    {http::login{"foo", "baz"}, {"POST", "/json_rpc"}},
+    {user, {"POST", "/get_info"}},
+    {user, {"GET", "/json_rpc"}}
+  };
+  for (const auto& attempt : attempts)
+  {
+    const std::string auth = digest_header(attempt.first, challenge, attempt.second.first, attempt.second.second);
+    EXPECT_TRUE(c.feed(json_rpc_head + auth + "Content-Length: 7\r\n\r\n{\"a\""));
+    EXPECT_EQ(0u, c.connection->get_buffered_body_size());
+    EXPECT_TRUE(c.feed(":1}"));
+    challenge = c.take_sent();
+    EXPECT_EQ(0u, challenge.rfind("HTTP/1.1 401 Unauthorized\r\n", 0));
+    EXPECT_NE(std::string::npos, challenge.find("stale=false"));
+  }
+  EXPECT_TRUE(c.handler.requests.empty());
+
+  // control: the right digest for the fresh challenge is accepted
+  EXPECT_TRUE(c.feed(json_rpc_head + digest_header(user, challenge, "POST", "/json_rpc") + "Content-Length: 7\r\n\r\n{\"a\":1}"));
+  ASSERT_EQ(1u, c.handler.requests.size());
+  EXPECT_EQ("{\"a\":1}", c.handler.requests.front().m_body);
+}
+
+TEST(HTTP, Server_Skips_Body_Of_Web_Page_Request)
+{
+  fed_connection c{boost::none};
+
+  EXPECT_TRUE(c.feed(json_rpc_head + "Origin: https://evil.example\r\nContent-Length: 4\r\n\r\n{"));
+  EXPECT_EQ(0u, c.connection->get_buffered_body_size());
+  EXPECT_TRUE(c.feed("\"\"}"));
+  EXPECT_EQ(0u, c.take_sent().rfind("HTTP/1.1 403 Forbidden\r\n", 0));
+  EXPECT_TRUE(c.handler.requests.empty());
+
+  // next request on the same connection is unaffected
+  EXPECT_TRUE(c.feed(json_rpc_head + "Content-Length: 2\r\n\r\n{}"));
+  ASSERT_EQ(1u, c.handler.requests.size());
+  EXPECT_EQ("{}", c.handler.requests.front().m_body);
+}
+
+TEST(HTTP, Server_Still_Limits_Body_Of_Refused_Request)
+{
+  const http::login user{"foo", "bar"};
+  fed_connection c{user};
+  c.config.m_max_content_length = 1000;
+
+  // a refused request cannot stream more than the size limit either
+  EXPECT_FALSE(c.feed(json_rpc_head + "Content-Length: 5000\r\n\r\n"));
+  EXPECT_TRUE(c.handler.requests.empty());
 }
 
 TEST(HTTP, Client_Keeps_Unknown_Header)
