@@ -34,6 +34,7 @@
 #include <mutex>
 #include <thread>
 #include <iostream>
+#include <vector>
 #ifdef __OpenBSD__
 #include <stdio.h>
 #endif
@@ -196,13 +197,19 @@ namespace epee
         if (m_read_status == state_cancelled)
           return false;
 
-        DWORD retval = ::WaitForSingleObject(::GetStdHandle(STD_INPUT_HANDLE), 100);
+        const HANDLE stdin_handle = ::GetStdHandle(STD_INPUT_HANDLE);
+        DWORD retval = ::WaitForSingleObject(stdin_handle, 100);
         switch (retval)
         {
           case WAIT_FAILED:
             return false;
           case WAIT_OBJECT_0:
-            return true;
+            // A console input handle is also signaled by focus, mouse, resize and key-up events. Reading a
+            // line then blocks until Enter is pressed, and stop() waits for this thread, so a node stopped
+            // over RPC kept its console window open. Only read once a character has been typed.
+            if (console_has_typed_input(stdin_handle))
+              return true;
+            break;
           default:
             break;
         }
@@ -211,6 +218,34 @@ namespace epee
 
       return true;
     }
+
+#if defined(WIN32)
+    //! \return True unless `handle` is a console whose input holds no typed character; such input is discarded
+    static bool console_has_typed_input(const HANDLE handle)
+    {
+      DWORD mode = 0;
+      DWORD count = 0;
+      if (!::GetConsoleMode(handle, &mode) || !::GetNumberOfConsoleInputEvents(handle, &count))
+        return true; // a pipe or a file: data is ready
+      if (count == 0)
+        return false;
+
+      std::vector<INPUT_RECORD> records(count);
+      DWORD read = 0;
+      if (!::PeekConsoleInputW(handle, records.data(), count, &read))
+        return true;
+      for (DWORD i = 0; i < read; ++i)
+      {
+        const INPUT_RECORD& record = records[i];
+        // Characters entered with Alt and the numeric keypad arrive when Alt is released
+        const KEY_EVENT_RECORD& key = record.Event.KeyEvent;
+        if (record.EventType == KEY_EVENT && key.uChar.UnicodeChar != 0 && (key.bKeyDown || key.wVirtualKeyCode == VK_MENU))
+          return true;
+      }
+      ::FlushConsoleInputBuffer(handle);
+      return false;
+    }
+#endif
 
     void reader_thread_func()
     {
