@@ -11,7 +11,8 @@ the repaired start height when it is opened again (with and without funds).
 
 With <previous-release-bin-dir> (a myt-wallet-rpc of an earlier release) the script also
 checks the upgrade path: the earlier release opens such a wallet first and skips every block,
-then this build opens the same wallet file and must find the funds.
+then this build opens the same wallet file and must find the funds. A previous release that already
+repairs the start height (1.1.2 and later) finds the funds itself; this build must then keep it as is.
 """
 import json, os, shutil, subprocess, sys, tempfile, time, urllib.request
 
@@ -80,11 +81,16 @@ def attribute(port, key):
         return None
 
 
-def check_repair_persisted(name, balance):
+def check_repair_persisted(name, balance, repaired_here=True):
     """Wallet <name> (start height above the chain) is open on B and was refreshed once by this
     build. Its repaired start height must reach the keys file: reopening it must not lower the
-    start height again (an empty wallet would otherwise be rescanned from 0 on every open)."""
-    assert attribute(B, REPAIR_ATTR) == "1", f"{name}: repair not recorded in the wallet cache"
+    start height again (an empty wallet would otherwise be rescanned from 0 on every open).
+    repaired_here=False: a previous release that already has the repair (1.1.2 and later) fixed the
+    start height before; this build must then find nothing to repair."""
+    if repaired_here:
+        assert attribute(B, REPAIR_ATTR) == "1", f"{name}: repair not recorded in the wallet cache"
+    else:
+        assert attribute(B, REPAIR_ATTR) is None, f"{name}: repaired again although the previous release had repaired it"
     rpc(B, "close_wallet")
     before = repair_warnings(B)
     for i in (1, 2):
@@ -179,7 +185,11 @@ def main():
         db = rpc(B, "get_balance")["balance"]
         print("same wallet file opened by this build, balance", db / 1e9)
         assert db == 12_345_000_000, "upgraded wallet did not find its funds"
-        check_repair_persisted("dave", 12_345_000_000)
+        # releases before 1.1.2 skip every block (balance 0); 1.1.2 and later repair the start height themselves
+        prev_repairs = old_balance == 12_345_000_000
+        if prev_repairs:
+            print("previous release already repairs the start height; this build must not repair again")
+        check_repair_persisted("dave", 12_345_000_000, repaired_here=not prev_repairs)
 
         # an empty wallet created by the previous release, then opened by this build
         restore(P, "frank", empty_seed, FAR_ABOVE_CHAIN)
@@ -188,7 +198,7 @@ def main():
         rpc(B, "open_wallet", {"filename": "frank", "password": ""})
         rpc(B, "refresh")
         assert rpc(B, "get_balance")["balance"] == 0
-        check_repair_persisted("frank", 0)
+        check_repair_persisted("frank", 0, repaired_here=not prev_repairs)
 
     rpc(B, "open_wallet", {"filename": "bob", "password": ""})
     sweep = rpc(B, "sweep_all", {"address": addr_a})

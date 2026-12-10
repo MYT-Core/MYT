@@ -136,6 +136,12 @@ namespace net_utils
 			bool after_init_connection();
 			virtual bool handle_recv(const void* ptr, size_t cb);
 			virtual bool handle_request(const http::http_request_info& query_info, http_response_info& response);
+			//! Called when the header of a request with a body is complete, before any of the body is stored.
+			//! \return false to refuse the request with `response`; the body is then read and discarded
+			//!   (keeping the request framing of a keep-alive connection intact) instead of being buffered.
+			virtual bool handle_request_head(const http::http_request_info& query_info, http_response_info& response) { return true; }
+			//! \return Bytes of the current request's body held in memory so far (for tests and diagnostics)
+			std::size_t get_buffered_body_size() const noexcept { return m_query_info.m_body.size(); }
 
 		private:
 			enum machine_state{
@@ -172,6 +178,7 @@ namespace net_utils
 
 			//major function 
 			inline bool handle_request_and_send_response(const http::http_request_info& query_info);
+			inline void send_response(const http::http_request_info& query_info, const http_response_info& response);
 
 
 			std::string get_not_found_response_body(const std::string& URI);
@@ -187,6 +194,8 @@ namespace net_utils
 			bool m_want_close;
 			size_t m_newlines;
 			size_t m_bytes_read;
+			bool m_discard_body;                     //!< body of a request refused by handle_request_head is skipped
+			http_response_info m_refused_response;   //!< sent once the refused request's body has been skipped
 		protected:
 			i_service_endpoint* m_psnd_hndlr; 
 			t_connection_context& m_conn_context;
@@ -226,28 +235,25 @@ namespace net_utils
 					m_config(config),
 					m_auth(m_config.m_user ? http_server_auth{*m_config.m_user, config.rng} : http_server_auth{})
 			{}
+			//! Refuses web-page and unauthenticated requests as soon as their header is complete, so their
+			//! body (up to the configured size limit) is skipped instead of being held in memory.
+			inline bool handle_request_head(const http_request_info& query_info, http_response_info& response)
+			{
+				m_head_checked = false;
+				if (!check_request(query_info, response))
+					return false;
+				m_head_checked = true; // checked once; handle_request must not count this request again
+				return true;
+			}
+
 			inline bool handle_request(const http_request_info& query_info, http_response_info& response)
 			{
 				CHECK_AND_ASSERT_MES(m_config.m_phandler, false, "m_config.m_phandler is NULL!!!!");
 
-				if (!detail::is_allowed_browser_request(query_info, m_config.m_access_control_origins))
-				{
-					// info level only: a web page could otherwise fill the log at the default level
-					MINFO("Refused an RPC request from a web page (Origin: \""<< query_info.m_header_info.m_origin
-						<< "\"); allow trusted origins with --rpc-access-control-origins");
-					response.m_response_code = 403;
-					response.m_response_comment = "Forbidden";
-					response.m_mime_tipe = "text/plain";
-					response.m_body = "Requests from web pages are refused unless their origin is allowed with --rpc-access-control-origins\n";
+				const bool head_checked = m_head_checked;
+				m_head_checked = false;
+				if (!head_checked && !check_request(query_info, response))
 					return true;
-				}
-
-				const auto auth_response = m_auth.get_response(query_info);
-				if (auth_response)
-				{
-					response = std::move(*auth_response);
-					return true;
-				}
 
 				//fill with default values
 				response.m_mime_tipe = "text/plain";
@@ -262,7 +268,7 @@ namespace net_utils
 			{
 				return m_config.m_phandler->init_server_thread();
 			}
-	
+
 			virtual bool thread_deinit()
 			{
 				return m_config.m_phandler->deinit_server_thread();
@@ -271,9 +277,35 @@ namespace net_utils
 			{}
 
 		private:
+			//! Browser filter, then HTTP digest authentication. Each call counts as one authentication attempt.
+			//! \return false if `response` was set to refuse the request
+			bool check_request(const http_request_info& query_info, http_response_info& response)
+			{
+				if (!detail::is_allowed_browser_request(query_info, m_config.m_access_control_origins))
+				{
+					// info level only: a web page could otherwise fill the log at the default level
+					MINFO("Refused an RPC request from a web page (Origin: \""<< query_info.m_header_info.m_origin
+						<< "\"); allow trusted origins with --rpc-access-control-origins");
+					response.m_response_code = 403;
+					response.m_response_comment = "Forbidden";
+					response.m_mime_tipe = "text/plain";
+					response.m_body = "Requests from web pages are refused unless their origin is allowed with --rpc-access-control-origins\n";
+					return false;
+				}
+
+				const auto auth_response = m_auth.get_response(query_info);
+				if (auth_response)
+				{
+					response = std::move(*auth_response);
+					return false;
+				}
+				return true;
+			}
+
 			//simple_http_connection_handler::config_type m_stub_config;
 			config_type& m_config;
 			http_server_auth m_auth;
+			bool m_head_checked{false}; //!< current request already passed check_request at its header
 		};
 	}
 }

@@ -54,6 +54,12 @@
 #include <memory>
 #include <thread>
 #include <type_traits>
+#include <boost/asio/ssl.hpp>
+#include <boost/filesystem.hpp>
+#include <cstdio>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509v3.h>
 #ifndef _WIN32
 #include <atomic>
 #include <csignal>
@@ -66,6 +72,7 @@
 #include "net/host.h"
 #include "net/i2p_address.h"
 #include "net/net_helper.h"
+#include "net/net_ssl.h"
 #include "net/net_utils_base.h"
 #include "net/socks.h"
 #include "net/socks_connect.h"
@@ -2481,3 +2488,208 @@ TEST(zmq, read_write_termination)
     EXPECT_EQ(net::zmq::make_error_code(ETERM), received.error());
 }
 
+// Post-1.1.2 hardening: with a user CA ("--daemon-ssl-ca-certificates" plus "--daemon-ssl-allow-chained"),
+// the server certificate must also name the host we connect to. Before, any certificate from that CA
+// was accepted for any host. Pinned certificates and fingerprints still identify a server by themselves.
+namespace
+{
+    using pkey_ptr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
+    using x509_ptr = std::unique_ptr<X509, decltype(&X509_free)>;
+
+    pkey_ptr make_ec_key()
+    {
+        pkey_ptr key{nullptr, &EVP_PKEY_free};
+        std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ctx{EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr), &EVP_PKEY_CTX_free};
+        EVP_PKEY* raw = nullptr;
+        if (ctx && EVP_PKEY_keygen_init(ctx.get()) > 0 &&
+            EVP_PKEY_CTX_set_ec_paramgen_curve_nid(ctx.get(), NID_X9_62_prime256v1) > 0 &&
+            EVP_PKEY_keygen(ctx.get(), &raw) > 0)
+            key.reset(raw);
+        return key;
+    }
+
+    bool add_extension(X509* cert, X509* issuer, const int nid, const char* value)
+    {
+        X509V3_CTX v3;
+        X509V3_set_ctx_nodb(&v3);
+        X509V3_set_ctx(&v3, issuer, cert, nullptr, nullptr, 0);
+        X509_EXTENSION* const ext = X509V3_EXT_conf_nid(nullptr, &v3, nid, const_cast<char*>(value));
+        if (!ext)
+            return false;
+        const bool added = X509_add_ext(cert, ext, -1) == 1;
+        X509_EXTENSION_free(ext);
+        return added;
+    }
+
+    //! \return Certificate for `key` named `cn`, signed by `issuer` (self-signed if null)
+    x509_ptr make_certificate(EVP_PKEY* key, const char* cn, const char* san, const bool ca, X509* issuer, EVP_PKEY* issuer_key, const long serial)
+    {
+        x509_ptr cert{X509_new(), &X509_free};
+        if (!cert)
+            return cert;
+        X509_set_version(cert.get(), 2);
+        ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), serial);
+        X509_gmtime_adj(X509_getm_notBefore(cert.get()), -3600);
+        X509_gmtime_adj(X509_getm_notAfter(cert.get()), 3600);
+        X509_set_pubkey(cert.get(), key);
+        X509_NAME* const name = X509_get_subject_name(cert.get());
+        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(cn), -1, -1, 0);
+        X509_set_issuer_name(cert.get(), issuer ? X509_get_subject_name(issuer) : name);
+
+        X509* const ext_issuer = issuer ? issuer : cert.get();
+        bool ok = add_extension(cert.get(), ext_issuer, NID_basic_constraints, ca ? "critical,CA:TRUE" : "critical,CA:FALSE");
+        if (ca)
+            ok = ok && add_extension(cert.get(), ext_issuer, NID_key_usage, "critical,keyCertSign,cRLSign");
+        if (san)
+            ok = ok && add_extension(cert.get(), ext_issuer, NID_subject_alt_name, san);
+        if (!ok || !X509_sign(cert.get(), issuer ? issuer_key : key, EVP_sha256()))
+            cert.reset();
+        return cert;
+    }
+
+    bool write_pem(const std::string& path, X509* cert)
+    {
+        std::unique_ptr<FILE, decltype(&std::fclose)> file{std::fopen(path.c_str(), "w"), &std::fclose};
+        return file && PEM_write_X509(file.get(), cert) == 1;
+    }
+
+    std::vector<std::uint8_t> sha256_fingerprint(X509* cert)
+    {
+        std::vector<std::uint8_t> digest(EVP_MAX_MD_SIZE);
+        unsigned int size = 0;
+        if (!X509_digest(cert, EVP_sha256(), digest.data(), &size))
+            return {};
+        digest.resize(size);
+        return digest;
+    }
+
+    //! \return True if a client with `options` completes a TLS handshake with a server using `cert`, connecting as `host`
+    bool tls_connects(const epee::net_utils::ssl_options_t& options, const std::string& host, X509* cert, EVP_PKEY* key)
+    {
+        using stream = boost::asio::ssl::stream<boost::asio::ip::tcp::socket>;
+
+        boost::asio::io_context server_io;
+        boost::asio::ip::tcp::acceptor acceptor{server_io, {boost::asio::ip::make_address("127.0.0.1"), 0}};
+        const auto port = acceptor.local_endpoint().port();
+        boost::asio::ssl::context server_context{boost::asio::ssl::context::tls_server};
+        if (SSL_CTX_use_certificate(server_context.native_handle(), cert) != 1 ||
+            SSL_CTX_use_PrivateKey(server_context.native_handle(), key) != 1)
+            return false;
+
+        std::thread server{[&] {
+            stream peer{server_io, server_context};
+            boost::system::error_code ec;
+            acceptor.accept(peer.next_layer(), ec);
+            if (!ec)
+                peer.handshake(stream::server, ec); // fails when the client refuses the certificate
+            peer.next_layer().close(ec);
+        }};
+
+        boost::asio::io_context client_io;
+        boost::asio::ssl::context client_context = options.create_context();
+        stream client{client_io, client_context};
+        boost::system::error_code ec;
+        client.next_layer().connect({boost::asio::ip::make_address("127.0.0.1"), port}, ec);
+        const bool connected = !ec &&
+            options.handshake(client_io, client, stream::client, {}, host, std::chrono::seconds(5));
+        client.next_layer().close(ec);
+        server.join();
+        return connected;
+    }
+
+    struct test_pki
+    {
+        test_pki()
+          : ca_key(make_ec_key()), server_key(make_ec_key()), ca(nullptr, &X509_free), server(nullptr, &X509_free),
+            server_ip(nullptr, &X509_free), self_signed(nullptr, &X509_free), dir(boost::filesystem::temp_directory_path() / boost::filesystem::unique_path())
+        {
+            if (!ca_key || !server_key)
+                return;
+            ca = make_certificate(ca_key.get(), "MYT test CA", nullptr, true, nullptr, nullptr, 1);
+            if (!ca)
+                return;
+            server = make_certificate(server_key.get(), "node.example", "DNS:node.example", false, ca.get(), ca_key.get(), 2);
+            server_ip = make_certificate(server_key.get(), "127.0.0.1", "IP:127.0.0.1", false, ca.get(), ca_key.get(), 3);
+            self_signed = make_certificate(server_key.get(), "node.example", "DNS:node.example", false, nullptr, nullptr, 4);
+            boost::filesystem::create_directories(dir);
+            ca_path = (dir / "ca.pem").string();
+            self_signed_path = (dir / "self.pem").string();
+            if (!write_pem(ca_path, ca.get()) || !write_pem(self_signed_path, self_signed.get()))
+                ca_path.clear();
+        }
+        ~test_pki()
+        {
+            boost::system::error_code ec;
+            boost::filesystem::remove_all(dir, ec);
+        }
+
+        bool ready() const { return server && server_ip && self_signed && !ca_path.empty(); }
+
+        epee::net_utils::ssl_options_t user_ca(std::vector<std::vector<std::uint8_t>> fingerprints = {}) const
+        {
+            epee::net_utils::ssl_options_t options{std::move(fingerprints), ca_path};
+            options.verification = epee::net_utils::ssl_verification_t::user_ca; // --daemon-ssl-allow-chained
+            return options;
+        }
+
+        pkey_ptr ca_key, server_key;
+        x509_ptr ca, server, server_ip, self_signed;
+        boost::filesystem::path dir;
+        std::string ca_path, self_signed_path;
+    };
+}
+
+TEST(ssl_verification, user_ca_requires_matching_host)
+{
+    test_pki pki;
+    ASSERT_TRUE(pki.ready());
+
+    EXPECT_TRUE(tls_connects(pki.user_ca(), "node.example", pki.server.get(), pki.server_key.get()));
+    EXPECT_TRUE(tls_connects(pki.user_ca(), "NODE.example", pki.server.get(), pki.server_key.get()));
+    EXPECT_TRUE(tls_connects(pki.user_ca(), "127.0.0.1", pki.server_ip.get(), pki.server_key.get()));
+
+    // a certificate from the same CA, but for another host
+    EXPECT_FALSE(tls_connects(pki.user_ca(), "other.example", pki.server.get(), pki.server_key.get()));
+    EXPECT_FALSE(tls_connects(pki.user_ca(), "127.0.0.1", pki.server.get(), pki.server_key.get()));
+    EXPECT_FALSE(tls_connects(pki.user_ca(), "node.example", pki.server_ip.get(), pki.server_key.get()));
+    EXPECT_FALSE(tls_connects(pki.user_ca(), "sub.node.example", pki.server.get(), pki.server_key.get()));
+}
+
+TEST(ssl_verification, user_ca_rejects_unknown_issuer)
+{
+    test_pki pki;
+    test_pki other;
+    ASSERT_TRUE(pki.ready());
+    ASSERT_TRUE(other.ready());
+
+    // right host name, but signed by a CA the client does not trust
+    EXPECT_FALSE(tls_connects(pki.user_ca(), "node.example", other.server.get(), other.server_key.get()));
+}
+
+TEST(ssl_verification, pinned_certificates_need_no_host_match)
+{
+    test_pki pki;
+    ASSERT_TRUE(pki.ready());
+
+    // an allowed fingerprint identifies the server by itself, as before
+    EXPECT_TRUE(tls_connects(pki.user_ca({sha256_fingerprint(pki.server.get())}), "other.example", pki.server.get(), pki.server_key.get()));
+    epee::net_utils::ssl_options_t fingerprint_only{{sha256_fingerprint(pki.server.get())}, ""};
+    EXPECT_TRUE(tls_connects(fingerprint_only, "other.example", pki.server.get(), pki.server_key.get()));
+    EXPECT_FALSE(tls_connects(fingerprint_only, "node.example", pki.server_ip.get(), pki.server_key.get()));
+
+    // --daemon-ssl-ca-certificates with the server's own certificate (no "allow chained"), as before
+    epee::net_utils::ssl_options_t pinned{{}, pki.self_signed_path};
+    EXPECT_TRUE(tls_connects(pinned, "other.example", pki.self_signed.get(), pki.server_key.get()));
+    EXPECT_FALSE(tls_connects(pinned, "node.example", pki.server.get(), pki.server_key.get()));
+}
+
+TEST(ssl_verification, autodetect_still_accepts_unverified_peer)
+{
+    test_pki pki;
+    ASSERT_TRUE(pki.ready());
+
+    // documented limitation: autodetect keeps an unverified connection encrypted (with a warning)
+    epee::net_utils::ssl_options_t options = pki.user_ca();
+    options.support = epee::net_utils::ssl_support_t::e_ssl_support_autodetect;
+    EXPECT_TRUE(tls_connects(options, "other.example", pki.server.get(), pki.server_key.get()));
+}

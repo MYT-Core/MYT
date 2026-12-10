@@ -360,12 +360,15 @@ namespace
     enum status{ kFail = 0, kStale, kPass };
 
     //! \return Status of the `response` field from the client
-    static status verify(const boost::string_ref method, const boost::string_ref request,
+    //! \param target the request-target of the HTTP request line; the digest `uri` must match it
+    //!   (RFC 7616 section 3.4.6), so an Authorization field only authenticates the request it was made for
+    static status verify(const boost::string_ref method, const boost::string_ref target, const boost::string_ref request,
       const http::http_server_auth::session& user)
     {
       const auto parsed = parse(request);
       if (parsed &&
           boost::equals(parsed->username, user.credentials.username) &&
+          boost::equals(parsed->uri, target) &&
           boost::fusion::any(digest_algorithms, has_valid_response{*parsed, user, method}))
       {
         if (boost::equals(parsed->nonce, user.nonce))
@@ -566,20 +569,44 @@ namespace
         );
       }
 
+      //! Compares the client `response` with the expected value without an early exit, so the
+      //! time taken does not depend on how many leading characters match (hex, case-insensitive).
       template<typename Result>
       bool check(const Result& result) const
       {
-        return boost::equals(request.response, result, ascii_iequal);
+        if (request.response.size() != result.size())
+          return false;
+        unsigned diff = 0;
+        auto client = request.response.begin();
+        for (const char expected : result)
+        {
+          diff |= unsigned(ascii_tolower(*client) ^ ascii_tolower(expected));
+          ++client;
+        }
+        return diff == 0;
       }
 
       template<typename Digest>
       bool operator()(const Digest& digest) const
       {
-        if (boost::starts_with(request.algorithm, Digest::name, ascii_iequal) ||
-            (request.algorithm.empty() && std::is_same<md5_, Digest>::value))
+        // only the exact names "<algo>" and "<algo>-sess" are accepted (RFC 7616 section 3.4)
+        bool session = false;
+        if (request.algorithm.empty())
+        {
+          if (!std::is_same<md5_, Digest>::value)
+            return false;
+        }
+        else if (!boost::equals(request.algorithm, Digest::name, ascii_iequal))
+        {
+          session = request.algorithm.size() == Digest::name.size() + sess_algo.size() &&
+            boost::starts_with(request.algorithm, Digest::name, ascii_iequal) &&
+            boost::ends_with(request.algorithm, sess_algo, ascii_iequal);
+          if (!session)
+            return false;
+        }
         {
           auto key = generate_a1(digest, user.credentials, auth_realm);
-          if (boost::ends_with(request.algorithm, sess_algo, ascii_iequal))
+          if (session)
           {
             key = digest(key, u8":", request.nonce, u8":", request.cnonce);
           }
@@ -766,7 +793,7 @@ namespace epee
         if (auth != fields.end())
         {
           ++(user->counter);
-          switch (auth_message::verify(request.m_http_method_str, auth->second, *user))
+          switch (auth_message::verify(request.m_http_method_str, request.m_URI, auth->second, *user))
           {
           case auth_message::kPass:
             return boost::none;
