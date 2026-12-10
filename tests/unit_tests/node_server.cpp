@@ -491,7 +491,10 @@ TEST(ban, file_banlist)
       "--data-dir",
       node_dir.string(),
       "--ban-list",
-      (unit_test::data_dir / "node" / "banlist_1.txt").string()
+      (unit_test::data_dir / "node" / "banlist_1.txt").string(),
+      // The ban list is read before the P2P port is bound. Binding the default port (39080, inside Linux's
+      // ephemeral port range) made the test fail whenever another socket on the machine used that port.
+      "--offline"
     }).options([]{
       boost::program_options::options_description options_description{};
       cryptonote::core::init_options(options_description);
