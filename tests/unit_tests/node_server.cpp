@@ -1343,7 +1343,7 @@ TEST(node_server, race_condition)
     shared_state_ptr shared_state = std::make_shared<shared_state_t>();
     shared_state->set_handler(new command_handler_t, &command_handler_t::destroy);
     connection_ptr conn{new connection_t(io_context, shared_state, {}, {})};
-    endpoint_t endpoint(boost::asio::ip::make_address("127.0.0.1"), 48080);
+    endpoint_t endpoint(boost::asio::ip::make_address("127.0.0.2"), 48080);
     conn->socket().connect(endpoint);
     conn->socket().set_option(boost::asio::ip::tcp::socket::reuse_address(true));
     conn->start({}, {});
@@ -1386,18 +1386,20 @@ TEST(node_server, race_condition)
   protocol_t protocol{};
   node_server_t node_server(protocol);
   protocol.set_p2p_endpoint(&node_server);
-  node_server.init(
+  // 127.0.0.2 instead of 127.0.0.1, see bind_same_p2p_port: an outgoing connection of an earlier test can hold
+  // 127.0.0.1:48080 as its source address, so binding it failed now and then and the test aborted the whole run.
+  ASSERT_TRUE(node_server.init(
     [&dir]{
       options_t options;
       boost::program_options::store(
         boost::program_options::command_line_parser({
-          "--p2p-bind-ip=127.0.0.1",
+          "--p2p-bind-ip=127.0.0.2",
           "--p2p-bind-port=48080",
           "--out-peers=0",
           "--data-dir",
           dir.string(),
           "--no-igd",
-          "--add-exclusive-node=127.0.0.1:48080",
+          "--add-exclusive-node=127.0.0.2:48080",
           "--check-updates=disabled",
           "--disable-dns-checkpoints",
         }).options([]{
@@ -1410,7 +1412,7 @@ TEST(node_server, race_condition)
       );
       return options;
     }()
-  );
+  ));
   worker_t worker([&]{
     node_server.run();
   });
