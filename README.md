@@ -26,6 +26,8 @@ at start, the wallet start-height repair) and adds:
 - `MYTLauncher.exe` protects the local mining node with a random RPC login,
   so other programs and users on the PC can no longer stop it or redirect its
   mining
+- on Windows, a node in a console window that is stopped with `stop_daemon`
+  now exits instead of waiting for a key press
 
 If you use your own CA and connect by IP address while the certificate only
 names the host (or the other way round), the wallet now refuses the node: use
