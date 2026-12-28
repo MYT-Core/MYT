@@ -756,8 +756,16 @@ TEST(boosted_tcp_server, shutdown)
     }
   };
 
+  // The levin config calls its commands handler for every new and closed connection, so it must be set
+  struct commands_handler_t : epee::levin::levin_commands_handler<context_t> {
+    int invoke(int, const epee::span<const uint8_t>, epee::byte_stream&, context_t&) override { return LEVIN_OK; }
+    int notify(int, const epee::span<const uint8_t>, context_t&) override { return LEVIN_OK; }
+  };
+
+  commands_handler_t commands_handler;
   boost::asio::ip::tcp::endpoint endpoint(boost::asio::ip::make_address("127.0.0.1"), 5262);
   epee::net_utils::boosted_tcp_server<handler_t> server(epee::net_utils::e_connection_type_P2P);
+  server.get_config_object().set_handler(&commands_handler);
   server.init_server(
     endpoint.port(),
     endpoint.address().to_string(),

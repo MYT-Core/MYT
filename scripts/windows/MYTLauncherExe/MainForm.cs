@@ -5,6 +5,7 @@ using System.Drawing;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using System.Windows.Forms;
 
@@ -240,6 +241,43 @@ public sealed class MainForm : Form
 
     private static int GetLocalRpcPort(NetworkMode mode) => mode == NetworkMode.Testnet ? 38081 : 39081;
 
+    /// <summary>
+    /// RPC login of the local mining node ("myt:" + 64 hex digits), so other programs and other users on
+    /// this PC cannot control it (stop mining, mine to another address). Created once and kept in the
+    /// user's own %LOCALAPPDATA%\myt, so a node that is still running from an earlier launcher start keeps
+    /// working with a wallet opened later.
+    /// </summary>
+    private bool TryGetLocalRpcLogin(out string login)
+    {
+        login = "";
+        var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "myt");
+        var file = Path.Combine(dir, "local-rpc-login");
+        try
+        {
+            if (File.Exists(file))
+            {
+                var stored = File.ReadAllText(file).Trim();
+                if (Regex.IsMatch(stored, "\\Amyt:[0-9a-f]{64}\\z"))
+                {
+                    login = stored;
+                    return true;
+                }
+            }
+
+            Directory.CreateDirectory(dir);
+            login = "myt:" + Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            File.WriteAllText(file, login);
+            return true;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            Log("Could not read or create the local RPC login: " + exception.Message);
+            MessageBox.Show("Could not prepare the login for the local node (" + file + ").",
+                "Local node", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return false;
+        }
+    }
+
     private void ValidateBinaries()
     {
         var missing = "";
@@ -298,18 +336,20 @@ public sealed class MainForm : Form
 
     private bool OpenWalletLocal()
     {
-        if (!EnsureWalletDirectory())
+        if (!EnsureWalletDirectory() || !TryGetLocalRpcLogin(out var rpcLogin))
             return false;
 
         var args = GetChainArgs(activeMode);
-        args.AddRange(["--daemon-address", $"127.0.0.1:{GetLocalRpcPort(activeMode)}", "--trusted-daemon"]);
+        args.AddRange(["--daemon-address", $"127.0.0.1:{GetLocalRpcPort(activeMode)}", "--trusted-daemon",
+            "--daemon-login", rpcLogin]);
         AddWalletFileArgs(args);
         return StartProgram("myt-wallet-cli.exe", args);
     }
 
     private bool StartLocalNode()
     {
-        if (!TryPriorityNodes(miningPriorityNode.Text, GetDefaultSeedP2PPort(activeMode), out var peers))
+        if (!TryPriorityNodes(miningPriorityNode.Text, GetDefaultSeedP2PPort(activeMode), out var peers) ||
+            !TryGetLocalRpcLogin(out var rpcLogin))
             return false;
 
         var dataDir = localDataDir.Text.Trim();
@@ -317,7 +357,7 @@ public sealed class MainForm : Form
         var args = GetChainArgs(activeMode);
         args.AddRange(["--data-dir", dataDir, "--p2p-bind-ip", "127.0.0.1",
             "--p2p-bind-port", GetLocalP2PPort(activeMode).ToString(), "--rpc-bind-ip", "127.0.0.1",
-            "--rpc-bind-port", GetLocalRpcPort(activeMode).ToString(),
+            "--rpc-bind-port", GetLocalRpcPort(activeMode).ToString(), "--rpc-login", rpcLogin,
             "--disable-dns-checkpoints", "--check-updates", "disabled", "--no-igd",
             "--out-peers", "16", "--in-peers", activeMode == NetworkMode.Mainnet ? "0" : "32",
             "--log-level", "1"]);

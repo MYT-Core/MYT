@@ -35,6 +35,19 @@ Then start `MYTLauncher.exe`.
 `start_mining` against a remote restricted public node is blocked by design.
 Mining should be done against a local node.
 
+## Local node login
+
+The local node (Mining Mode) only accepts RPC requests with a login, so other
+programs and other users on the PC cannot stop mining or mine to another
+address. The launcher creates a random login once and keeps it in
+`%LOCALAPPDATA%\myt\local-rpc-login` (in your own user profile, which other
+standard users cannot read). It
+passes it to `mytd.exe` (`--rpc-login`) and to the wallet it opens
+(`--daemon-login`). To use the local node from another tool, give that tool the
+same login, e.g. `myt-wallet-cli.exe --daemon-login <content of the file>`.
+A node that was started by an older launcher keeps running without a login
+until it is restarted.
+
 
 ## Online wallet TLS
 
