@@ -5,6 +5,9 @@ name: ci/gh-actions/depends
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   APT_SET_CONF: |
     tee -a /etc/apt/apt.conf.d/80-custom << EOF
