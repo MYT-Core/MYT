@@ -62,10 +62,12 @@ namespace
     if (zmq_getsockopt(socket, ZMQ_LAST_ENDPOINT, endpoint, &size) != 0)
       return false;
 
-    const net::scheme_and_authority bound{endpoint};
-    if (bound.scheme != "tcp")
+    constexpr const char tcp_scheme[] = "tcp://";
+    boost::string_ref bound{endpoint};
+    if (!bound.starts_with(tcp_scheme))
       return false;
-    const auto ip = net::get_network_address(bound.authority, 0);
+    bound.remove_prefix(sizeof(tcp_scheme) - 1);
+    const auto ip = net::get_network_address(bound, 0);
     return ip && ip->is_loopback();
   }
 
