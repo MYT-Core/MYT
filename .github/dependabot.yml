@@ -8,6 +8,9 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    ignore:
+      # Consensus: RandomX master is v2, MYT mines rx/0 (v1). Only update it by hand.
+      - dependency-name: external/randomx
   - package-ecosystem: nuget
     directory: /scripts/windows/MYTLauncherExe
     schedule:
