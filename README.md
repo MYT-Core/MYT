@@ -28,6 +28,11 @@ at start, the wallet start-height repair) and adds:
   mining
 - on Windows, a node in a console window that is stopped with `stop_daemon`
   now exits instead of waiting for a key press
+- the fixes of upstream Monero v0.18.5.5, among them a limit for pingback
+  connections per subnet, a data race when sending over TLS, strict handling of
+  truncated integers and the same timestamp check for alternative chains as for
+  the main chain
+- Unbound 1.26.3 in the Windows build
 
 If you use your own CA and connect by IP address while the certificate only
 names the host (or the other way round), the wallet now refuses the node: use
