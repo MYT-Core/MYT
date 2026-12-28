@@ -47,7 +47,7 @@ jobs:
             libssl-dev libzmq3-dev libunbound-dev libsodium-dev liblzma-dev \
             libreadline-dev libexpat1-dev libhidapi-dev libusb-1.0-0-dev \
             libprotobuf-dev protobuf-compiler
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ github.workspace }}/.ccache
           key: ccache-ubuntu-24.04-${{ github.sha }}
