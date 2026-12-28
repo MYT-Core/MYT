@@ -42,18 +42,10 @@
 
 namespace po = boost::program_options;
 
-enum lookup_t { LOOKUP_A, LOOKUP_TXT };
-
-static std::vector<std::string> lookup(lookup_t type, const char *hostname)
+static std::vector<std::string> lookup_txt_records(const std::string &hostname)
 {
   bool dnssec_available = false, dnssec_valid = false;
-  std::vector<std::string> res;
-  switch (type)
-  {
-    case LOOKUP_A: res = tools::DNSResolver::instance().get_ipv4(hostname, dnssec_available, dnssec_valid); break;
-    case LOOKUP_TXT: res = tools::DNSResolver::instance().get_txt_record(hostname, dnssec_available, dnssec_valid); break;
-    default: MERROR("Invalid lookup type: " << (int)type); return {};
-  }
+  auto res = tools::DNSResolver::instance().get_txt_record(hostname, dnssec_available, dnssec_valid);
   if (!dnssec_available)
   {
     MWARNING("No DNSSEC for " << hostname);
@@ -68,12 +60,12 @@ static std::vector<std::string> lookup(lookup_t type, const char *hostname)
   return res;
 }
 
-static void lookup(lookup_t type, const std::vector<std::string> hostnames)
+static void check_txt_records(const std::vector<std::string> &hostnames)
 {
   std::vector<std::vector<std::string>> results;
   for (const std::string &hostname: hostnames)
   {
-    auto res = lookup(type, hostname.c_str());
+    auto res = lookup_txt_records(hostname);
     if (!res.empty())
     {
       std::sort(res.begin(), res.end());
@@ -129,20 +121,18 @@ int main(int argc, char* argv[])
   mlog_configure("", true);
   mlog_set_categories("+" MONERO_DEFAULT_LOG_CATEGORY ":INFO");
 
-  lookup(LOOKUP_A, {"seed-a.myt.invalid", "seed-b.myt.invalid"});
+  check_txt_records({"updates.myt.invalid"});
 
-  lookup(LOOKUP_TXT, {"updates.myt.invalid"});
-
-  lookup(LOOKUP_TXT, {"checkpoints.myt.invalid"});
+  check_txt_records({"checkpoints.myt.invalid"});
 
   // those are in the code, but don't seem to actually exist
 #if 0
-  lookup(LOOKUP_TXT, {"testpoints.myt.invalid"});
+  check_txt_records({"testpoints.myt.invalid"});
 
-  lookup(LOOKUP_TXT, {"stagenetpoints.myt.invalid"});
+  check_txt_records({"stagenetpoints.myt.invalid"});
 #endif
 
-  lookup(LOOKUP_TXT, {"segheights.myt.invalid"});
+  check_txt_records({"segheights.myt.invalid"});
 
   return 0;
   CATCH_ENTRY_L0("main", 1);
